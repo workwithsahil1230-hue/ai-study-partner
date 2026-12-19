@@ -31,6 +31,13 @@ const dbBadge = document.getElementById('dbBadge');
 const themeToggle = document.getElementById('themeToggle');
 const themeIcon = document.getElementById('themeIcon');
 
+// Mobile Drawer DOM
+const historyDrawerBtn = document.getElementById('historyDrawerBtn');
+const drawerBadge = document.getElementById('drawerBadge');
+const closeDrawerBtn = document.getElementById('closeDrawerBtn');
+const drawerBackdrop = document.getElementById('drawerBackdrop');
+const historySidebar = document.getElementById('historySidebar');
+
 // PDF & Image Upload DOM
 const pdfInput = document.getElementById('pdfInput');
 const uploadBtn = document.getElementById('uploadBtn');
@@ -75,22 +82,66 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function setHasChatState(hasChat) {
+  document.body.classList.toggle('has-chat', Boolean(hasChat));
+}
+
 // ============================================================================
-// 1. THEME TOGGLE (Light / Dark)
+// 1. MOBILE DRAWER CONTROLS (Auto-resets cleanly when switching to PC width)
 // ============================================================================
+function openHistoryDrawer() {
+  historySidebar.classList.add('open');
+  drawerBackdrop.hidden = false;
+  document.body.classList.add('drawer-open');
+}
+
+function closeHistoryDrawer() {
+  historySidebar.classList.remove('open');
+  drawerBackdrop.hidden = true;
+  document.body.classList.remove('drawer-open');
+}
+
+historyDrawerBtn.addEventListener('click', openHistoryDrawer);
+closeDrawerBtn.addEventListener('click', closeHistoryDrawer);
+drawerBackdrop.addEventListener('click', closeHistoryDrawer);
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && historySidebar.classList.contains('open')) {
+    closeHistoryDrawer();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (window.innerWidth > 900 && historySidebar.classList.contains('open')) {
+    closeHistoryDrawer();
+  }
+});
+
+// ============================================================================
+// 2. THEME TOGGLE (Light / Dark + Mobile Browser Status Bar Color)
+// ============================================================================
+function syncThemeMeta(isDark) {
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute('content', isDark ? '#000000' : '#fbfbfd');
+  }
+}
+
 if (localStorage.getItem('study-theme') === 'dark') {
   document.body.classList.add('dark');
   themeIcon.textContent = '☀';
+  syncThemeMeta(true);
 }
 
 themeToggle.addEventListener('click', () => {
   const isDark = document.body.classList.toggle('dark');
   themeIcon.textContent = isDark ? '☀' : '☾';
   localStorage.setItem('study-theme', isDark ? 'dark' : 'light');
+  syncThemeMeta(isDark);
 });
 
 // ============================================================================
-// 2. VOICE INPUT (Speech-to-Text) & READ-ALOUD (Text-to-Speech)
+// 3. VOICE INPUT (Speech-to-Text) & READ-ALOUD (Text-to-Speech)
 // ============================================================================
 function stopSpeaking() {
   if ('speechSynthesis' in window) {
@@ -219,7 +270,7 @@ micBtn.addEventListener('click', () => {
 });
 
 // ============================================================================
-// 3. AUTH MODAL & SESSION FLOW
+// 4. AUTH MODAL & SESSION FLOW
 // ============================================================================
 function setAuthMode(mode) {
   authMode = mode;
@@ -254,6 +305,7 @@ function applySignedInState(user) {
   currentUser = user;
   userNameBadge.textContent = user.name;
   userMenu.hidden = false;
+  historyDrawerBtn.hidden = false;
   openAuthBtn.hidden = true;
   authModal.hidden = true;
   appMain.classList.remove('locked');
@@ -264,6 +316,7 @@ function applySignedInState(user) {
 
 function applySignedOutState() {
   stopSpeaking();
+  closeHistoryDrawer();
   if (recognition && isListening) recognition.stop();
   clearPendingImage();
 
@@ -277,10 +330,12 @@ function applySignedOutState() {
   attachedPdfName = '';
 
   userMenu.hidden = true;
+  historyDrawerBtn.hidden = true;
   openAuthBtn.hidden = false;
   copyBtn.hidden = true;
   exportPdfBtn.hidden = true;
   hidePdfBanner();
+  setHasChatState(false);
   chatBox.innerHTML = emptyStateHTML;
   bindChips();
   renderChatList('');
@@ -349,11 +404,11 @@ async function checkAuth() {
 }
 
 // ============================================================================
-// 4. MODE SWITCHING & PLACEHOLDERS
+// 5. MODE SWITCHING & PLACEHOLDERS
 // ============================================================================
 function updateInputPlaceholder() {
   if (pendingImage) {
-    input.placeholder = `Ask about ${pendingImage.imageName} (or just click Ask)...`;
+    input.placeholder = `Ask about ${pendingImage.imageName} (or tap Ask)...`;
   } else if (pendingPdf) {
     input.placeholder = `Ask anything about ${pendingPdf.pdfName}...`;
   } else if (attachedPdfName) {
@@ -361,7 +416,7 @@ function updateInputPlaceholder() {
   } else if (currentChatId) {
     input.placeholder = 'Ask a follow-up question...';
   } else {
-    input.placeholder = 'Ask, speak, or upload PDF / handwritten notes...';
+    input.placeholder = 'Ask, speak, or upload PDF / notes...';
   }
 }
 
@@ -377,7 +432,7 @@ function setMode(mode) {
 modeButtons.forEach((btn) => btn.addEventListener('click', () => setMode(btn.dataset.mode)));
 
 // ============================================================================
-// 5. PDF UPLOAD & IMAGE (GEMINI VISION) UPLOAD
+// 6. PDF UPLOAD & IMAGE (GEMINI VISION) UPLOAD
 // ============================================================================
 function showPdfBanner(name, meta = '') {
   pdfNameText.textContent = name;
@@ -432,7 +487,7 @@ pdfInput.addEventListener('change', async () => {
 
     pendingPdf = data;
     const pageLabel = `${data.pages} ${data.pages === 1 ? 'page' : 'pages'}`;
-    showPdfBanner(data.pdfName, data.truncated ? `${pageLabel} • first part loaded` : pageLabel);
+    showPdfBanner(data.pdfName, data.truncated ? `${pageLabel} • first part` : pageLabel);
     input.focus();
   } catch {
     hidePdfBanner();
@@ -467,7 +522,6 @@ removePdfBtn.addEventListener('click', async () => {
   }
 });
 
-// Image / Handwritten Notes Upload
 function clearPendingImage() {
   if (pendingImage?.previewUrl) {
     URL.revokeObjectURL(pendingImage.previewUrl);
@@ -525,7 +579,7 @@ imageInput.addEventListener('change', async () => {
     }
 
     pendingImage = { imageId: data.imageId, imageName: data.imageName, previewUrl };
-    imageMetaText.textContent = 'Ready for Gemini Vision';
+    imageMetaText.textContent = 'Ready';
     updateInputPlaceholder();
     input.focus();
   } catch {
@@ -541,7 +595,7 @@ imageInput.addEventListener('change', async () => {
 removeImageBtn.addEventListener('click', clearPendingImage);
 
 // ============================================================================
-// 6. QUICK CHIPS & NEW CHAT
+// 7. QUICK CHIPS & NEW CHAT
 // ============================================================================
 function bindChips() {
   document.querySelectorAll('.chip').forEach((chip) => {
@@ -556,6 +610,7 @@ bindChips();
 
 function startNewChat() {
   stopSpeaking();
+  closeHistoryDrawer();
   clearPendingImage();
   currentChatId = null;
   currentChatTitle = '';
@@ -566,16 +621,17 @@ function startNewChat() {
   copyBtn.hidden = true;
   exportPdfBtn.hidden = true;
   hidePdfBanner();
+  setHasChatState(false);
   chatBox.innerHTML = emptyStateHTML;
   bindChips();
   renderChatList(historySearch.value);
-  input.focus();
+  if (window.innerWidth > 900) input.focus();
 }
 
 newChatBtn.addEventListener('click', startNewChat);
 
 // ============================================================================
-// 7. MARKDOWN + INTERACTIVE QUIZ + 3D FLIPPABLE FLASHCARDS RENDERERS
+// 8. MARKDOWN + INTERACTIVE QUIZ + 3D FLIPPABLE FLASHCARDS (WITH SWIPE)
 // ============================================================================
 function formatMarkdown(text) {
   const escaped = escapeHtml(text);
@@ -811,16 +867,46 @@ function buildFlashcardsElement(data) {
       <div class="fc-face front">
         <span class="fc-side-tag">Question</span>
         <div class="fc-body">${escapeHtml(active.front)}</div>
-        <span class="fc-hint">Click card to flip</span>
+        <span class="fc-hint">Tap to flip • Swipe for next</span>
       </div>
       <div class="fc-face back">
         <span class="fc-side-tag">Answer</span>
         <div class="fc-body">${escapeHtml(active.back)}</div>
-        <span class="fc-hint">Click card to flip back</span>
+        <span class="fc-hint">Tap to flip back</span>
       </div>
     `;
 
-    stage.addEventListener('click', () => inner.classList.toggle('flipped'));
+    // Touch swipe support for mobile phones
+    let touchStartX = 0;
+    let swiped = false;
+
+    stage.addEventListener('touchstart', (e) => {
+      touchStartX = e.changedTouches[0].clientX;
+      swiped = false;
+    }, { passive: true });
+
+    stage.addEventListener('touchend', (e) => {
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      if (Math.abs(dx) > 45) {
+        swiped = true;
+        if (dx < 0 && currentIndex < cards.length - 1) {
+          currentIndex++;
+          renderView();
+        } else if (dx > 0 && currentIndex > 0) {
+          currentIndex--;
+          renderView();
+        }
+      }
+    }, { passive: true });
+
+    stage.addEventListener('click', () => {
+      if (swiped) {
+        swiped = false;
+        return;
+      }
+      inner.classList.toggle('flipped');
+    });
+
     stage.appendChild(inner);
 
     const nav = document.createElement('div');
@@ -886,11 +972,12 @@ function renderAssistantContent(bubble, rawText) {
 }
 
 // ============================================================================
-// 8. APPEND MESSAGE BUBBLE (with Read-Aloud Button on Assistant Messages)
+// 9. APPEND MESSAGE BUBBLE (with Read-Aloud Button on Assistant Messages)
 // ============================================================================
 function appendMessage(role, content, mode = currentMode, attachmentName = '') {
   const emptyEl = chatBox.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
+  setHasChatState(true);
 
   const row = document.createElement('div');
   row.className = `msg-row ${role}`;
@@ -942,7 +1029,7 @@ function appendMessage(role, content, mode = currentMode, attachmentName = '') {
 }
 
 // ============================================================================
-// 9. EXPORT STUDY NOTES AS PDF (One-Click Download + Print Fallback)
+// 10. EXPORT STUDY NOTES AS PDF (One-Click Download + Print Fallback)
 // ============================================================================
 function buildPrintableHtml() {
   const titleText = currentChatTitle || currentChatMessages[0]?.content?.slice(0, 60) || 'Study Notes';
@@ -1066,7 +1153,7 @@ function openPrintFallback(htmlString) {
 }
 
 // ============================================================================
-// 10. COPY LATEST ANSWER
+// 11. COPY LATEST ANSWER
 // ============================================================================
 copyBtn.addEventListener('click', async () => {
   if (!lastRawAnswer) return;
@@ -1080,7 +1167,7 @@ copyBtn.addEventListener('click', async () => {
 });
 
 // ============================================================================
-// 11. SUBMIT MESSAGE & STREAM REPLY LIVE
+// 12. SUBMIT MESSAGE & STREAM REPLY LIVE
 // ============================================================================
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1225,10 +1312,11 @@ form.addEventListener('submit', async (e) => {
 });
 
 // ============================================================================
-// 12. CHAT HISTORY SIDEBAR
+// 13. CHAT HISTORY SIDEBAR & DRAWER SYNC
 // ============================================================================
 async function openChat(chatId) {
   stopSpeaking();
+  closeHistoryDrawer();
   clearPendingImage();
 
   try {
@@ -1254,6 +1342,7 @@ async function openChat(chatId) {
       if (msg.role === 'assistant') lastRawAnswer = msg.content;
     }
 
+    setHasChatState(currentChatMessages.length > 0);
     copyBtn.hidden = !lastRawAnswer;
     exportPdfBtn.hidden = currentChatMessages.length === 0;
 
@@ -1288,6 +1377,7 @@ function renderChatList(filterText = '') {
     : allChats;
 
   historyCount.textContent = allChats.length;
+  drawerBadge.textContent = allChats.length;
   historyList.innerHTML = '';
 
   if (!filtered.length) {
