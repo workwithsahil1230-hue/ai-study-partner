@@ -2,9 +2,12 @@ let currentMode = 'Explain';
 let currentChatId = null;
 let lastRawAnswer = '';
 let allChats = [];
-let pendingPdf = null;      // { pdfId, pdfName, pages }
-let attachedPdfName = '';   // PDF already saved on currentChatId
+let pendingPdf = null;
+let attachedPdfName = '';
+let currentUser = null;
+let authMode = 'login'; // 'login' | 'signup'
 
+const appMain = document.getElementById('appMain');
 const modeButtons = document.querySelectorAll('.mode-btn');
 const form = document.getElementById('studyForm');
 const input = document.getElementById('questionInput');
@@ -26,6 +29,23 @@ const pdfNameText = document.getElementById('pdfNameText');
 const pdfMetaText = document.getElementById('pdfMetaText');
 const removePdfBtn = document.getElementById('removePdfBtn');
 
+// Auth DOM elements
+const userMenu = document.getElementById('userMenu');
+const userNameBadge = document.getElementById('userNameBadge');
+const logoutBtn = document.getElementById('logoutBtn');
+const openAuthBtn = document.getElementById('openAuthBtn');
+const authModal = document.getElementById('authModal');
+const authTitle = document.getElementById('authTitle');
+const authSubtitle = document.getElementById('authSubtitle');
+const authTabs = document.querySelectorAll('.auth-tab');
+const authForm = document.getElementById('authForm');
+const nameField = document.getElementById('nameField');
+const authName = document.getElementById('authName');
+const authEmail = document.getElementById('authEmail');
+const authPassword = document.getElementById('authPassword');
+const authError = document.getElementById('authError');
+const authSubmitBtn = document.getElementById('authSubmitBtn');
+
 const emptyStateHTML = chatBox.innerHTML;
 
 // 1. Theme Toggle (Light / Dark)
@@ -40,7 +60,133 @@ themeToggle.addEventListener('click', () => {
   localStorage.setItem('study-theme', isDark ? 'dark' : 'light');
 });
 
-// 2. Mode Switching
+// 2. Auth Modal & Session Flow
+function setAuthMode(mode) {
+  authMode = mode;
+  authError.hidden = true;
+  authTabs.forEach((t) => t.classList.toggle('active', t.dataset.authMode === mode));
+
+  if (mode === 'signup') {
+    authTitle.textContent = 'Create your account';
+    authSubtitle.textContent = 'Keep your personal study chats and PDF notes separate from everyone else.';
+    nameField.hidden = false;
+    authName.required = true;
+    authPassword.autocomplete = 'new-password';
+    authSubmitBtn.textContent = 'Create Account';
+  } else {
+    authTitle.textContent = 'Welcome back';
+    authSubtitle.textContent = 'Sign in to access your private study history and PDF notes.';
+    nameField.hidden = true;
+    authName.required = false;
+    authPassword.autocomplete = 'current-password';
+    authSubmitBtn.textContent = 'Log In';
+  }
+}
+
+authTabs.forEach((tab) => {
+  tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode));
+});
+
+function showAuthError(msg) {
+  authError.textContent = msg;
+  authError.hidden = false;
+}
+
+function applySignedInState(user) {
+  currentUser = user;
+  userNameBadge.textContent = user.name;
+  userMenu.hidden = false;
+  openAuthBtn.hidden = true;
+  authModal.hidden = true;
+  appMain.classList.remove('locked');
+  authForm.reset();
+  authError.hidden = true;
+  loadChatHistory();
+}
+
+function applySignedOutState() {
+  currentUser = null;
+  allChats = [];
+  currentChatId = null;
+  lastRawAnswer = '';
+  pendingPdf = null;
+  attachedPdfName = '';
+
+  userMenu.hidden = true;
+  openAuthBtn.hidden = false;
+  copyBtn.hidden = true;
+  hidePdfBanner();
+  chatBox.innerHTML = emptyStateHTML;
+  bindChips();
+  renderChatList('');
+
+  appMain.classList.add('locked');
+  authModal.hidden = false;
+}
+
+openAuthBtn.addEventListener('click', () => {
+  authModal.hidden = false;
+  appMain.classList.add('locked');
+});
+
+authForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  authError.hidden = true;
+  authSubmitBtn.disabled = true;
+  authSubmitBtn.textContent = authMode === 'signup' ? 'Creating account...' : 'Signing in...';
+
+  const endpoint = authMode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+  const payload =
+    authMode === 'signup'
+      ? { name: authName.value.trim(), email: authEmail.value.trim(), password: authPassword.value }
+      : { email: authEmail.value.trim(), password: authPassword.value };
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showAuthError(data.error || 'Authentication failed.');
+      return;
+    }
+
+    applySignedInState(data.user);
+  } catch {
+    showAuthError('Could not reach the server. Please try again.');
+  } finally {
+    authSubmitBtn.disabled = false;
+    authSubmitBtn.textContent = authMode === 'signup' ? 'Create Account' : 'Log In';
+  }
+});
+
+logoutBtn.addEventListener('click', async () => {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' });
+  } finally {
+    setAuthMode('login');
+    applySignedOutState();
+  }
+});
+
+async function checkAuth() {
+  try {
+    const res = await fetch('/api/auth/me');
+    const data = await res.json();
+    if (data.user) {
+      applySignedInState(data.user);
+    } else {
+      applySignedOutState();
+    }
+  } catch {
+    applySignedOutState();
+  }
+}
+
+// 3. Mode Switching
 function setMode(mode) {
   currentMode = mode;
   modeButtons.forEach((b) => {
@@ -54,7 +200,7 @@ modeButtons.forEach((btn) => {
   btn.addEventListener('click', () => setMode(btn.dataset.mode));
 });
 
-// 3. PDF Banner Helpers & Upload Flow
+// 4. PDF Banner Helpers & Upload Flow
 function showPdfBanner(name, meta = '') {
   pdfNameText.textContent = name;
   pdfMetaText.textContent = meta;
@@ -101,6 +247,11 @@ pdfInput.addEventListener('change', async () => {
       body: formData
     });
 
+    if (res.status === 401) {
+      applySignedOutState();
+      return;
+    }
+
     const data = await res.json();
     if (!res.ok) {
       hidePdfBanner();
@@ -134,7 +285,11 @@ removePdfBtn.addEventListener('click', async () => {
 
   if (currentChatId && attachedPdfName) {
     try {
-      await fetch(`/api/chats/${currentChatId}/pdf`, { method: 'DELETE' });
+      const res = await fetch(`/api/chats/${currentChatId}/pdf`, { method: 'DELETE' });
+      if (res.status === 401) {
+        applySignedOutState();
+        return;
+      }
       attachedPdfName = '';
       hidePdfBanner();
       await loadChatHistory();
@@ -144,7 +299,7 @@ removePdfBtn.addEventListener('click', async () => {
   }
 });
 
-// 4. Quick Topic Chips
+// 5. Quick Topic Chips
 function bindChips() {
   document.querySelectorAll('.chip').forEach((chip) => {
     chip.addEventListener('click', () => {
@@ -159,7 +314,7 @@ function bindChips() {
 }
 bindChips();
 
-// 5. Start a New Chat
+// 6. Start a New Chat
 function startNewChat() {
   currentChatId = null;
   lastRawAnswer = '';
@@ -175,7 +330,7 @@ function startNewChat() {
 
 newChatBtn.addEventListener('click', startNewChat);
 
-// 6. Lightweight Markdown Formatter
+// 7. Lightweight Markdown Formatter
 function formatMarkdown(text) {
   const escaped = text
     .replace(/&/g, '&amp;')
@@ -232,7 +387,7 @@ function formatMarkdown(text) {
   return `<div class="ai-output">${html}</div>`;
 }
 
-// 7. Helper: Add a Message Bubble to Chat Box
+// 8. Helper: Add a Message Bubble to Chat Box
 function appendMessage(role, content, mode = currentMode) {
   const emptyEl = chatBox.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
@@ -261,7 +416,7 @@ function appendMessage(role, content, mode = currentMode) {
   return bubble;
 }
 
-// 8. Copy Latest AI Answer
+// 9. Copy Latest AI Answer
 copyBtn.addEventListener('click', async () => {
   if (!lastRawAnswer) return;
   try {
@@ -275,9 +430,14 @@ copyBtn.addEventListener('click', async () => {
   }
 });
 
-// 9. Submit Message & Stream Reply Live
+// 10. Submit Message & Stream Reply Live
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!currentUser) {
+    applySignedOutState();
+    return;
+  }
+
   const question = input.value.trim();
   if (!question) return;
 
@@ -307,6 +467,11 @@ form.addEventListener('submit', async (e) => {
         mode: currentMode
       })
     });
+
+    if (res.status === 401) {
+      applySignedOutState();
+      return;
+    }
 
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -364,10 +529,14 @@ form.addEventListener('submit', async (e) => {
   }
 });
 
-// 10. Open a Saved Chat from History Sidebar
+// 11. Open a Saved Chat from History Sidebar
 async function openChat(chatId) {
   try {
     const res = await fetch(`/api/chats/${chatId}`);
+    if (res.status === 401) {
+      applySignedOutState();
+      return;
+    }
     if (!res.ok) return;
     const chat = await res.json();
 
@@ -398,7 +567,7 @@ async function openChat(chatId) {
   }
 }
 
-// 11. Format Short Timestamp
+// 12. Format Short Timestamp
 function formatTime(isoDate) {
   if (!isoDate) return '';
   const d = new Date(isoDate);
@@ -409,7 +578,7 @@ function formatTime(isoDate) {
     : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-// 12. Render Sidebar Chat List (with Search Filter)
+// 13. Render Sidebar Chat List (with Search Filter)
 function renderChatList(filterText = '') {
   const query = filterText.trim().toLowerCase();
   const filtered = query
@@ -476,7 +645,11 @@ function renderChatList(filterText = '') {
     delBtn.textContent = '×';
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
-      await fetch(`/api/chats/${chat._id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/chats/${chat._id}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        applySignedOutState();
+        return;
+      }
       if (currentChatId === chat._id) {
         startNewChat();
       }
@@ -494,6 +667,10 @@ historySearch.addEventListener('input', (e) => renderChatList(e.target.value));
 async function loadChatHistory() {
   try {
     const res = await fetch('/api/chats');
+    if (res.status === 401) {
+      applySignedOutState();
+      return;
+    }
     const chats = await res.json();
     allChats = Array.isArray(chats) ? chats : [];
     renderChatList(historySearch.value);
@@ -502,7 +679,7 @@ async function loadChatHistory() {
   }
 }
 
-// 13. Check Server & Database Status
+// 14. Check Server & Database Status
 async function checkStatus() {
   try {
     const res = await fetch('/api/status');
@@ -514,4 +691,4 @@ async function checkStatus() {
 }
 
 checkStatus();
-loadChatHistory();
+checkAuth();

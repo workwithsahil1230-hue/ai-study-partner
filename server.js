@@ -4,9 +4,13 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import cookieParser from 'cookie-parser';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import Chat from './models/chat.js';
+import User from './models/User.js';
 
 dotenv.config();
 
@@ -17,8 +21,62 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1); // Required on Render for secure cookies behind HTTPS proxy
 app.use(express.json());
+app.use(cookieParser());
 app.use(express.static(path.join(__dirname, 'public')));
+
+// ============================================================================
+// AUTH CONFIGURATION (JWT in HttpOnly Cookie)
+// ============================================================================
+const AUTH_COOKIE = 'study_token';
+const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+const jwtSecret = (process.env.JWT_SECRET || '').trim() || 'dev-local-jwt-secret-change-me';
+
+if (!process.env.JWT_SECRET) {
+  console.warn('Warning: JWT_SECRET not set in .env. Add a strong JWT_SECRET before deploying.');
+}
+
+function getCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProd,
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+  };
+}
+
+function issueAuthCookie(res, user) {
+  const payload = {
+    id: user._id.toString(),
+    name: user.name,
+    email: user.email
+  };
+  const token = jwt.sign(payload, jwtSecret, { expiresIn: '7d' });
+  res.cookie(AUTH_COOKIE, token, getCookieOptions());
+  return payload;
+}
+
+function getAuthUserFromRequest(req) {
+  const token = req.cookies?.[AUTH_COOKIE];
+  if (!token) return null;
+  try {
+    const decoded = jwt.verify(token, jwtSecret);
+    return { id: decoded.id, name: decoded.name, email: decoded.email };
+  } catch {
+    return null;
+  }
+}
+
+function requireAuth(req, res, next) {
+  const user = getAuthUserFromRequest(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please log in to continue.' });
+  }
+  req.user = user;
+  next();
+}
 
 // ============================================================================
 // PDF UPLOAD SETUP (In-Memory, Max 10 MB)
@@ -39,16 +97,17 @@ const upload = multer({
 });
 
 // ============================================================================
-// STORAGE: MongoDB Atlas (if configured) OR Persistent Local File (data/chats.json)
+// STORAGE: MongoDB Atlas (Primary) OR Persistent Local Files (data/*.json)
 // ============================================================================
 let isMongoConnected = false;
 const DATA_DIR = path.join(__dirname, 'data');
 const LOCAL_CHATS_FILE = path.join(DATA_DIR, 'chats.json');
+const LOCAL_USERS_FILE = path.join(DATA_DIR, 'users.json');
 
-function loadLocalChats() {
+function loadJsonFile(filePath) {
   try {
-    if (!fs.existsSync(LOCAL_CHATS_FILE)) return [];
-    const raw = fs.readFileSync(LOCAL_CHATS_FILE, 'utf-8');
+    if (!fs.existsSync(filePath)) return [];
+    const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -56,18 +115,19 @@ function loadLocalChats() {
   }
 }
 
-function saveLocalChats(chats) {
+function saveJsonFile(filePath, data) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(LOCAL_CHATS_FILE, JSON.stringify(chats, null, 2), 'utf-8');
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
   } catch (err) {
-    console.error('Could not save local chats:', err.message);
+    console.error(`Could not save ${path.basename(filePath)}:`, err.message);
   }
 }
 
-let localChats = loadLocalChats();
+let localChats = loadJsonFile(LOCAL_CHATS_FILE);
+let localUsers = loadJsonFile(LOCAL_USERS_FILE);
 
 const mongoUri = (process.env.MONGO_URI || '').trim();
 if (mongoUri && !mongoUri.includes('your_mongodb_atlas_connection_string')) {
@@ -81,8 +141,113 @@ if (mongoUri && !mongoUri.includes('your_mongodb_atlas_connection_string')) {
       console.error('MongoDB failed, using local file storage:', err.message);
     });
 } else {
-  console.log('MONGO_URI not set — running in Local Mode (saved to data/chats.json).');
+  console.log('MONGO_URI not set — running in Local Mode (saved in data/).');
 }
+
+// ============================================================================
+// AUTH API ROUTES
+// ============================================================================
+
+// POST /api/auth/signup — Create a new user account
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const email = (req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+
+    if (!name || name.length < 2) {
+      return res.status(400).json({ error: 'Please enter your name (at least 2 characters).' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    let createdUser;
+
+    if (isMongoConnected) {
+      const exists = await User.findOne({ email });
+      if (exists) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      createdUser = await User.create({ name, email, passwordHash });
+    } else {
+      const exists = localUsers.find((u) => u.email === email);
+      if (exists) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      createdUser = {
+        _id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name,
+        email,
+        passwordHash,
+        createdAt: new Date().toISOString()
+      };
+      localUsers.push(createdUser);
+      saveJsonFile(LOCAL_USERS_FILE, localUsers);
+    }
+
+    const userPayload = issueAuthCookie(res, createdUser);
+    res.status(201).json({ user: userPayload });
+  } catch (error) {
+    console.error('Signup Error:', error);
+    if (error.code === 11000) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+    res.status(500).json({ error: 'Could not create account. Please try again.' });
+  }
+});
+
+// POST /api/auth/login — Sign in to an existing account
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const email = (req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Please enter both email and password.' });
+    }
+
+    const user = isMongoConnected
+      ? await User.findOne({ email })
+      : localUsers.find((u) => u.email === email);
+
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    const userPayload = issueAuthCookie(res, user);
+    res.json({ user: userPayload });
+  } catch (error) {
+    console.error('Login Error:', error);
+    res.status(500).json({ error: 'Could not log in. Please try again.' });
+  }
+});
+
+// POST /api/auth/logout — Clear session cookie
+app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie(AUTH_COOKIE, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProd,
+    path: '/'
+  });
+  res.json({ success: true });
+});
+
+// GET /api/auth/me — Check current logged-in user
+app.get('/api/auth/me', (req, res) => {
+  const user = getAuthUserFromRequest(req);
+  res.json({ user });
+});
 
 // ============================================================================
 // AI PROVIDERS: Groq (Primary) + Gemini (Backup)
@@ -466,11 +631,11 @@ async function openBestAIStream(history, prompt) {
 }
 
 // ============================================================================
-// PDF & CHAT HISTORY API ROUTES
+// PROTECTED PDF & CHAT HISTORY API ROUTES (Per-User Isolated)
 // ============================================================================
 
-// POST /api/upload-pdf — Extract text from uploaded PDF
-app.post('/api/upload-pdf', (req, res) => {
+// POST /api/upload-pdf — Extract text from uploaded PDF (scoped to current user)
+app.post('/api/upload-pdf', requireAuth, (req, res) => {
   upload.single('pdf')(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || 'Could not upload PDF.' });
@@ -494,13 +659,13 @@ app.post('/api/upload-pdf', (req, res) => {
       const pdfId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       pendingPdfs.set(pdfId, {
+        userId: req.user.id,
         pdfName: req.file.originalname,
         pdfText: trimmedText,
         pages: parsed.numpages || 1
       });
 
-      // Keep temporary map bounded
-      if (pendingPdfs.size > 30) {
+      if (pendingPdfs.size > 40) {
         const oldestKey = pendingPdfs.keys().next().value;
         pendingPdfs.delete(oldestKey);
       }
@@ -518,9 +683,10 @@ app.post('/api/upload-pdf', (req, res) => {
   });
 });
 
-// POST /api/chat — Send a message (with optional uploaded PDF) & stream reply
-app.post('/api/chat', async (req, res) => {
+// POST /api/chat — Send a message in the logged-in user's chat & stream reply
+app.post('/api/chat', requireAuth, async (req, res) => {
   try {
+    const userId = req.user.id;
     const { chatId, pdfId, question, mode = 'Explain' } = req.body;
 
     if (!question || !question.trim()) {
@@ -535,18 +701,19 @@ app.post('/api/chat', async (req, res) => {
     const safeMode = validModes.includes(mode) ? mode : 'Explain';
     const cleanQuestion = question.trim();
 
-    // Load existing chat if chatId was provided
+    // Load existing chat ONLY if it belongs to this user
     let existingChat = null;
     if (chatId) {
       if (isMongoConnected && mongoose.Types.ObjectId.isValid(chatId)) {
-        existingChat = await Chat.findById(chatId);
+        existingChat = await Chat.findOne({ _id: chatId, userId });
       } else if (!isMongoConnected) {
-        existingChat = localChats.find((c) => c._id === chatId) || null;
+        existingChat = localChats.find((c) => c._id === chatId && c.userId === userId) || null;
       }
     }
 
-    // Resolve PDF context (either newly uploaded pdfId or already attached to this chat)
-    const pendingPdf = pdfId ? pendingPdfs.get(pdfId) : null;
+    // Resolve PDF context ONLY if it belongs to this user
+    const rawPendingPdf = pdfId ? pendingPdfs.get(pdfId) : null;
+    const pendingPdf = rawPendingPdf && rawPendingPdf.userId === userId ? rawPendingPdf : null;
     const activePdfName = pendingPdf?.pdfName || existingChat?.pdfName || '';
     const activePdfText = pendingPdf?.pdfText || existingChat?.pdfText || '';
 
@@ -560,7 +727,7 @@ app.post('/api/chat', async (req, res) => {
     );
 
     const { provider, modelName, upstream } = await openBestAIStream(previousMessages, prompt);
-    console.log(`Streaming via ${provider.toUpperCase()} (${modelName})${activePdfName ? ` [PDF: ${activePdfName}]` : ''}`);
+    console.log(`Streaming via ${provider.toUpperCase()} (${modelName}) for ${req.user.email}`);
 
     const activeChatId = existingChat
       ? existingChat._id.toString()
@@ -601,6 +768,7 @@ app.post('/api/chat', async (req, res) => {
       } else {
         await Chat.create({
           _id: activeChatId,
+          userId,
           title: autoTitle,
           mode: safeMode,
           pdfName: activePdfName,
@@ -621,6 +789,7 @@ app.post('/api/chat', async (req, res) => {
       } else {
         localChats.unshift({
           _id: activeChatId,
+          userId,
           title: autoTitle,
           mode: safeMode,
           pdfName: activePdfName,
@@ -630,8 +799,7 @@ app.post('/api/chat', async (req, res) => {
           updatedAt: now
         });
       }
-      if (localChats.length > 50) localChats.pop();
-      saveLocalChats(localChats);
+      saveJsonFile(LOCAL_CHATS_FILE, localChats);
     }
 
     if (pdfId && pendingPdf) {
@@ -656,20 +824,22 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// DELETE /api/chats/:id/pdf — Detach a PDF from an existing chat
-app.delete('/api/chats/:id/pdf', async (req, res) => {
+// DELETE /api/chats/:id/pdf — Detach a PDF from the user's own chat
+app.delete('/api/chats/:id/pdf', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user.id;
+
     if (isMongoConnected) {
       if (mongoose.Types.ObjectId.isValid(id)) {
-        await Chat.findByIdAndUpdate(id, { pdfName: '', pdfText: '' });
+        await Chat.findOneAndUpdate({ _id: id, userId }, { pdfName: '', pdfText: '' });
       }
     } else {
-      const chat = localChats.find((c) => c._id === id);
+      const chat = localChats.find((c) => c._id === id && c.userId === userId);
       if (chat) {
         chat.pdfName = '';
         chat.pdfText = '';
-        saveLocalChats(localChats);
+        saveJsonFile(LOCAL_CHATS_FILE, localChats);
       }
     }
     res.json({ success: true });
@@ -679,11 +849,13 @@ app.delete('/api/chats/:id/pdf', async (req, res) => {
   }
 });
 
-// GET /api/chats — List all saved chats for the sidebar
-app.get('/api/chats', async (req, res) => {
+// GET /api/chats — List ONLY the logged-in user's chats
+app.get('/api/chats', requireAuth, async (req, res) => {
   try {
+    const userId = req.user.id;
+
     if (isMongoConnected) {
-      const chats = await Chat.find().select('-pdfText').sort({ updatedAt: -1 }).limit(50);
+      const chats = await Chat.find({ userId }).select('-pdfText').sort({ updatedAt: -1 }).limit(50);
       return res.json(
         chats.map((c) => ({
           _id: c._id,
@@ -696,8 +868,9 @@ app.get('/api/chats', async (req, res) => {
       );
     }
 
+    const userChats = localChats.filter((c) => c.userId === userId).slice(0, 50);
     res.json(
-      localChats.map((c) => ({
+      userChats.map((c) => ({
         _id: c._id,
         title: c.title,
         mode: c.mode,
@@ -712,19 +885,20 @@ app.get('/api/chats', async (req, res) => {
   }
 });
 
-// GET /api/chats/:id — Load all messages of one chat
-app.get('/api/chats/:id', async (req, res) => {
+// GET /api/chats/:id — Load one chat ONLY if owned by the logged-in user
+app.get('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user.id;
     let chat = null;
 
     if (isMongoConnected) {
       if (!mongoose.Types.ObjectId.isValid(id)) {
         return res.status(404).json({ error: 'Chat not found.' });
       }
-      chat = await Chat.findById(id).select('-pdfText');
+      chat = await Chat.findOne({ _id: id, userId }).select('-pdfText');
     } else {
-      const found = localChats.find((c) => c._id === id);
+      const found = localChats.find((c) => c._id === id && c.userId === userId);
       if (found) {
         const { pdfText, ...rest } = found;
         chat = rest;
@@ -739,17 +913,19 @@ app.get('/api/chats/:id', async (req, res) => {
   }
 });
 
-// DELETE /api/chats/:id — Delete one chat from history
-app.delete('/api/chats/:id', async (req, res) => {
+// DELETE /api/chats/:id — Delete one chat ONLY if owned by the logged-in user
+app.delete('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user.id;
+
     if (isMongoConnected) {
       if (mongoose.Types.ObjectId.isValid(id)) {
-        await Chat.findByIdAndDelete(id);
+        await Chat.findOneAndDelete({ _id: id, userId });
       }
     } else {
-      localChats = localChats.filter((c) => c._id !== id);
-      saveLocalChats(localChats);
+      localChats = localChats.filter((c) => !(c._id === id && c.userId === userId));
+      saveJsonFile(LOCAL_CHATS_FILE, localChats);
     }
     res.json({ success: true });
   } catch (error) {
@@ -758,7 +934,7 @@ app.delete('/api/chats/:id', async (req, res) => {
   }
 });
 
-// GET /api/status — Check server, database, and active providers
+// GET /api/status — Public health check
 app.get('/api/status', (req, res) => {
   const providers = [];
   if (groqApiKey) providers.push('Groq');

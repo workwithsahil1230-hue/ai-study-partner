@@ -15,6 +15,11 @@
       </div>
       <div class="nav-actions">
         <span id="dbBadge" class="status-pill">Connecting...</span>
+        <div id="userMenu" class="user-menu" hidden>
+          <span id="userNameBadge" class="user-pill"></span>
+          <button id="logoutBtn" class="subtle-btn" type="button">Log Out</button>
+        </div>
+        <button id="openAuthBtn" class="new-chat-btn" type="button" hidden>Sign In</button>
         <button id="themeToggle" class="icon-btn" aria-label="Toggle dark mode" title="Switch theme">
           <span id="themeIcon">☾</span>
         </button>
@@ -22,7 +27,7 @@
     </div>
   </header>
 
-  <main class="container">
+  <main class="container" id="appMain">
     <section class="hero">
       <h1>Think deeper.<br />Study smarter.</h1>
       <p>Upload your PDF notes or ask any topic for instant explanations, summaries, quizzes, and flashcards.</p>
@@ -103,6 +108,41 @@
       </aside>
     </section>
   </main>
+
+  <!-- Frosted Glass Auth Modal -->
+  <div id="authModal" class="auth-overlay" hidden>
+    <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+      <div class="auth-brand">Study.</div>
+      <h2 id="authTitle">Welcome back</h2>
+      <p id="authSubtitle" class="auth-sub">Sign in to access your private study history and PDF notes.</p>
+
+      <div class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab active" data-auth-mode="login">Log In</button>
+        <button type="button" class="auth-tab" data-auth-mode="signup">Sign Up</button>
+      </div>
+
+      <form id="authForm" class="auth-form">
+        <div id="nameField" class="field-group" hidden>
+          <label for="authName">Full Name</label>
+          <input type="text" id="authName" placeholder="e.g., Aayush Kumar" autocomplete="name" />
+        </div>
+
+        <div class="field-group">
+          <label for="authEmail">Email</label>
+          <input type="email" id="authEmail" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+
+        <div class="field-group">
+          <label for="authPassword">Password</label>
+          <input type="password" id="authPassword" placeholder="At least 6 characters" autocomplete="current-password" minlength="6" required />
+        </div>
+
+        <p id="authError" class="auth-error" hidden></p>
+
+        <button type="submit" id="authSubmitBtn" class="auth-submit-btn">Log In</button>
+      </form>
+    </div>
+  </div>
 
   <footer class="footer">
     <p>Designed for focused learning. Powered by Groq &amp; Gemini.</p>
