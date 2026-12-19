@@ -79,12 +79,13 @@ function requireAuth(req, res, next) {
 }
 
 // ============================================================================
-// PDF UPLOAD SETUP (In-Memory, Max 10 MB)
+// FILE UPLOADS: PDF Notes (Max 10 MB) + Images / Handwritten Notes (Max 8 MB)
 // ============================================================================
 const MAX_PDF_CHARS = 16000;
 const pendingPdfs = new Map();
+const pendingImages = new Map();
 
-const upload = multer({
+const pdfUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
@@ -93,6 +94,17 @@ const upload = multer({
       file.originalname.toLowerCase().endsWith('.pdf');
     if (isPdf) cb(null, true);
     else cb(new Error('Only PDF files are allowed.'));
+  }
+});
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
+const imageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (ALLOWED_IMAGE_MIMES.has(file.mimetype)) cb(null, true);
+    else cb(new Error('Only JPG, PNG, WEBP, or GIF images are allowed.'));
   }
 });
 
@@ -147,8 +159,6 @@ if (mongoUri && !mongoUri.includes('your_mongodb_atlas_connection_string')) {
 // ============================================================================
 // AUTH API ROUTES
 // ============================================================================
-
-// POST /api/auth/signup — Create a new user account
 app.post('/api/auth/signup', async (req, res) => {
   try {
     const name = (req.body.name || '').trim();
@@ -201,7 +211,6 @@ app.post('/api/auth/signup', async (req, res) => {
   }
 });
 
-// POST /api/auth/login — Sign in to an existing account
 app.post('/api/auth/login', async (req, res) => {
   try {
     const email = (req.body.email || '').trim().toLowerCase();
@@ -232,7 +241,6 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// POST /api/auth/logout — Clear session cookie
 app.post('/api/auth/logout', (req, res) => {
   res.clearCookie(AUTH_COOKIE, {
     httpOnly: true,
@@ -243,14 +251,13 @@ app.post('/api/auth/logout', (req, res) => {
   res.json({ success: true });
 });
 
-// GET /api/auth/me — Check current logged-in user
 app.get('/api/auth/me', (req, res) => {
   const user = getAuthUserFromRequest(req);
   res.json({ user });
 });
 
 // ============================================================================
-// AI PROVIDERS: Groq (Primary) + Gemini (Backup)
+// AI PROVIDERS: Groq (Primary Text) + Gemini (Backup Text & Vision)
 // ============================================================================
 const groqApiKey = (process.env.GROQ_API_KEY || '').trim();
 const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -258,51 +265,77 @@ const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
-function buildUserPrompt(mode, question, isFollowUp, pdfName = '', pdfText = '') {
-  let pdfBlock = '';
+function buildUserPrompt(mode, question, isFollowUp, pdfName = '', pdfText = '', hasImage = false) {
+  let contextBlock = '';
   if (pdfText) {
-    pdfBlock = `Use the following uploaded PDF notes ("${pdfName}") as your primary source material:\n---\n${pdfText}\n---\n\n`;
+    contextBlock += `Use the following uploaded PDF notes ("${pdfName}") as your primary source material:\n---\n${pdfText}\n---\n\n`;
+  }
+  if (hasImage) {
+    contextBlock += `Carefully read any handwriting, equations, diagrams, or textbook text in the attached image and base your response on it.\n\n`;
+  }
+
+  // Interactive Quiz Mode — strict JSON schema for clickable UI cards
+  if (mode === 'Quiz') {
+    return `${contextBlock}Create a 4-question multiple-choice quiz based on the request${isFollowUp ? ' and our conversation' : ''}.
+Return ONLY valid JSON (no markdown fences, no extra text before or after) in this exact structure:
+{
+  "type": "quiz",
+  "topic": "Short Quiz Title",
+  "questions": [
+    {
+      "question": "Clear question text?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanation": "One concise sentence explaining why this answer is correct."
+    }
+  ]
+}
+
+Request: ${question}`;
+  }
+
+  // Interactive Flashcards Mode — strict JSON schema for 3D flippable cards
+  if (mode === 'Flashcards') {
+    return `${contextBlock}Create 6 high-yield active-recall flashcards based on the request${isFollowUp ? ' and our conversation' : ''}.
+Return ONLY valid JSON (no markdown fences, no extra text before or after) in this exact structure:
+{
+  "type": "flashcards",
+  "topic": "Short Deck Title",
+  "cards": [
+    {
+      "front": "Term or question on the front",
+      "back": "Clear, concise answer on the back"
+    }
+  ]
+}
+
+Request: ${question}`;
   }
 
   if (isFollowUp) {
     const modeNote = {
-      Explain: 'Answer this follow-up clearly in simple words based on our conversation and any attached PDF notes.',
-      Summary: 'Answer this follow-up as 5 crisp bullet points with bold key terms.',
-      Quiz: 'Create 3 short multiple-choice questions (A, B, C, D) based on our conversation and any attached PDF notes, with a brief **Answer Key** at the bottom.',
-      Flashcards: 'Create 5 short flashcards based on our conversation and any attached PDF notes formatted as **Card 1**, **Q:** ..., **A:** ...'
+      Explain: 'Answer this follow-up clearly in simple words based on our conversation and any attached notes or image.',
+      Summary: 'Answer this follow-up as 5 crisp bullet points with bold key terms.'
     };
-    return `${pdfBlock}${modeNote[mode] || modeNote.Explain}\n\nFollow-up: ${question}`;
+    return `${contextBlock}${modeNote[mode] || modeNote.Explain}\n\nFollow-up: ${question}`;
   }
 
-  const prompts = {
-    Explain: `${pdfBlock}Explain this clearly and concisely in simple words:
-1. Short plain-English definition
-2. How it works (3-4 brief steps)
-3. One relatable real-world example
+  if (mode === 'Summary') {
+    return `${contextBlock}Summarize the key points into 5 to 7 crisp bullet points for 60-second exam revision. Bold key terms.
+
+Request: ${question}`;
+  }
+
+  return `${contextBlock}Explain this clearly and concisely in simple words:
+1. Short plain-English definition or overview
+2. Step-by-step explanation or solution
+3. One relatable real-world example (or key formula/rule)
 4. Quick 1-line exam takeaway
 
-Request: ${question}`,
-
-    Summary: `${pdfBlock}Summarize the key points into 5 to 7 crisp bullet points for 60-second exam revision. Bold key terms.
-
-Request: ${question}`,
-
-    Quiz: `${pdfBlock}Create 3 short multiple-choice questions (A, B, C, D) based on the request and notes. Put a brief **Answer Key** at the bottom.
-
-Request: ${question}`,
-
-    Flashcards: `${pdfBlock}Create 5 short active-recall flashcards formatted as:
-**Card 1**
-**Q:** ...
-**A:** ...
-
-Request: ${question}`
-  };
-
-  return prompts[mode] || prompts.Explain;
+Request: ${question}`;
 }
 
-// --- 1. GROQ ---
+// --- 1. GROQ (Text Only) ---
 let cachedGroqModels = [];
 let groqModelsPromise = null;
 
@@ -381,7 +414,7 @@ async function openGroqStream(history, prompt) {
       const body = {
         model: modelName,
         messages,
-        temperature: 0.5,
+        temperature: 0.4,
         stream: true,
         ...(extras || {})
       };
@@ -452,7 +485,7 @@ async function pipeGroqSSE(upstream, res) {
   return fullAnswer;
 }
 
-// --- 2. GEMINI ---
+// --- 2. GEMINI (Text + Multimodal Vision) ---
 let cachedGeminiModels = [];
 let geminiModelsPromise = null;
 
@@ -516,18 +549,34 @@ function pinGeminiModel(modelName) {
   cachedGeminiModels = [modelName, ...cachedGeminiModels.filter((m) => m !== modelName)];
 }
 
-async function openGeminiStream(history, prompt) {
+async function openGeminiStream(history, prompt, imageAttachment = null) {
   if (!geminiApiKey) return null;
 
-  const models = await getGeminiModels();
+  let models = await getGeminiModels();
+  // Vision requires Gemini multimodal models (exclude text-only Gemma models)
+  if (imageAttachment) {
+    const visionModels = models.filter((m) => /^gemini/i.test(m));
+    if (visionModels.length > 0) models = visionModels;
+  }
+
   let lastError = null;
+
+  const userParts = [{ text: prompt }];
+  if (imageAttachment) {
+    userParts.push({
+      inlineData: {
+        mimeType: imageAttachment.mimeType,
+        data: imageAttachment.base64Data
+      }
+    });
+  }
 
   const contents = [
     ...history.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: m.content }]
     })),
-    { role: 'user', parts: [{ text: prompt }] }
+    { role: 'user', parts: userParts }
   ];
 
   for (const modelName of models) {
@@ -607,7 +656,15 @@ async function pipeGeminiSSE(upstream, res) {
   return fullAnswer;
 }
 
-async function openBestAIStream(history, prompt) {
+async function openBestAIStream(history, prompt, imageAttachment = null) {
+  // Always route image/handwritten-note uploads directly to Gemini Vision
+  if (imageAttachment) {
+    if (!geminiApiKey) {
+      throw { status: 400, message: 'GEMINI_API_KEY is required in .env to analyze uploaded images.' };
+    }
+    return await openGeminiStream(history, prompt, imageAttachment);
+  }
+
   let lastError = null;
 
   if (groqApiKey) {
@@ -631,16 +688,15 @@ async function openBestAIStream(history, prompt) {
 }
 
 // ============================================================================
-// PROTECTED PDF & CHAT HISTORY API ROUTES (Per-User Isolated)
+// PROTECTED UPLOAD & CHAT HISTORY API ROUTES (Per-User Isolated)
 // ============================================================================
 
-// POST /api/upload-pdf — Extract text from uploaded PDF (scoped to current user)
+// POST /api/upload-pdf — Extract text from uploaded PDF
 app.post('/api/upload-pdf', requireAuth, (req, res) => {
-  upload.single('pdf')(req, res, async (err) => {
+  pdfUpload.single('pdf')(req, res, async (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || 'Could not upload PDF.' });
     }
-
     if (!req.file) {
       return res.status(400).json({ error: 'Please select a PDF file.' });
     }
@@ -651,7 +707,7 @@ app.post('/api/upload-pdf', requireAuth, (req, res) => {
 
       if (!cleanText) {
         return res.status(400).json({
-          error: 'No readable text found in this PDF. (Scanned image-only PDFs are not supported yet.)'
+          error: 'No readable text found in this PDF. Tip: For scanned pages, upload a screenshot/photo using the Image button.'
         });
       }
 
@@ -666,8 +722,7 @@ app.post('/api/upload-pdf', requireAuth, (req, res) => {
       });
 
       if (pendingPdfs.size > 40) {
-        const oldestKey = pendingPdfs.keys().next().value;
-        pendingPdfs.delete(oldestKey);
+        pendingPdfs.delete(pendingPdfs.keys().next().value);
       }
 
       res.json({
@@ -683,25 +738,68 @@ app.post('/api/upload-pdf', requireAuth, (req, res) => {
   });
 });
 
-// POST /api/chat — Send a message in the logged-in user's chat & stream reply
+// POST /api/upload-image — Stage an image/handwritten note for Gemini Vision
+app.post('/api/upload-image', requireAuth, (req, res) => {
+  imageUpload.single('image')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.message || 'Could not upload image.' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Please select an image file.' });
+    }
+
+    const imageId = `img_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    pendingImages.set(imageId, {
+      userId: req.user.id,
+      imageName: req.file.originalname,
+      mimeType: req.file.mimetype,
+      base64Data: req.file.buffer.toString('base64')
+    });
+
+    if (pendingImages.size > 40) {
+      pendingImages.delete(pendingImages.keys().next().value);
+    }
+
+    res.json({
+      imageId,
+      imageName: req.file.originalname,
+      mimeType: req.file.mimetype
+    });
+  });
+});
+
+// POST /api/chat — Stream reply (with optional PDF or Image) and persist per user
 app.post('/api/chat', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
-    const { chatId, pdfId, question, mode = 'Explain' } = req.body;
+    const { chatId, pdfId, imageId, question = '', mode = 'Explain' } = req.body;
 
-    if (!question || !question.trim()) {
-      return res.status(400).json({ error: 'Please enter a topic or question.' });
+    const validModes = ['Explain', 'Summary', 'Quiz', 'Flashcards'];
+    const safeMode = validModes.includes(mode) ? mode : 'Explain';
+
+    // Resolve optional uploaded image (scoped strictly to current user)
+    const rawPendingImg = imageId ? pendingImages.get(imageId) : null;
+    const pendingImage = rawPendingImg && rawPendingImg.userId === userId ? rawPendingImg : null;
+
+    let cleanQuestion = String(question || '').trim();
+    if (!cleanQuestion && pendingImage) {
+      const defaults = {
+        Explain: 'Explain and solve everything shown in this image step by step.',
+        Summary: 'Summarize the key notes and concepts shown in this image.',
+        Quiz: 'Create a practice quiz based on the content in this image.',
+        Flashcards: 'Create study flashcards from the content in this image.'
+      };
+      cleanQuestion = defaults[safeMode];
+    }
+
+    if (!cleanQuestion) {
+      return res.status(400).json({ error: 'Please enter a topic, question, or upload an image.' });
     }
 
     if (!groqApiKey && !geminiApiKey) {
       return res.status(500).json({ error: 'Add GROQ_API_KEY and/or GEMINI_API_KEY in your .env file.' });
     }
 
-    const validModes = ['Explain', 'Summary', 'Quiz', 'Flashcards'];
-    const safeMode = validModes.includes(mode) ? mode : 'Explain';
-    const cleanQuestion = question.trim();
-
-    // Load existing chat ONLY if it belongs to this user
     let existingChat = null;
     if (chatId) {
       if (isMongoConnected && mongoose.Types.ObjectId.isValid(chatId)) {
@@ -711,7 +809,6 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       }
     }
 
-    // Resolve PDF context ONLY if it belongs to this user
     const rawPendingPdf = pdfId ? pendingPdfs.get(pdfId) : null;
     const pendingPdf = rawPendingPdf && rawPendingPdf.userId === userId ? rawPendingPdf : null;
     const activePdfName = pendingPdf?.pdfName || existingChat?.pdfName || '';
@@ -723,11 +820,18 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       cleanQuestion,
       previousMessages.length > 0,
       activePdfName,
-      activePdfText
+      activePdfText,
+      Boolean(pendingImage)
     );
 
-    const { provider, modelName, upstream } = await openBestAIStream(previousMessages, prompt);
-    console.log(`Streaming via ${provider.toUpperCase()} (${modelName}) for ${req.user.email}`);
+    const { provider, modelName, upstream } = await openBestAIStream(
+      previousMessages,
+      prompt,
+      pendingImage
+    );
+    console.log(
+      `Streaming via ${provider.toUpperCase()} (${modelName})${pendingImage ? ' [VISION]' : ''} for ${req.user.email}`
+    );
 
     const activeChatId = existingChat
       ? existingChat._id.toString()
@@ -752,9 +856,25 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     }
 
     const now = new Date().toISOString();
-    const userMsg = { role: 'user', mode: safeMode, content: cleanQuestion, createdAt: now };
-    const assistantMsg = { role: 'assistant', mode: safeMode, content: fullAnswer, createdAt: now };
-    const autoTitle = cleanQuestion.length > 48 ? `${cleanQuestion.slice(0, 48)}...` : cleanQuestion;
+    const userMsg = {
+      role: 'user',
+      mode: safeMode,
+      attachmentName: pendingImage ? pendingImage.imageName : '',
+      content: cleanQuestion,
+      createdAt: now
+    };
+    const assistantMsg = {
+      role: 'assistant',
+      mode: safeMode,
+      attachmentName: '',
+      content: fullAnswer,
+      createdAt: now
+    };
+
+    const rawTitle = pendingImage && !String(question || '').trim()
+      ? `Image: ${pendingImage.imageName}`
+      : cleanQuestion;
+    const autoTitle = rawTitle.length > 48 ? `${rawTitle.slice(0, 48)}...` : rawTitle;
 
     if (isMongoConnected) {
       if (existingChat) {
@@ -802,9 +922,8 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       saveJsonFile(LOCAL_CHATS_FILE, localChats);
     }
 
-    if (pdfId && pendingPdf) {
-      pendingPdfs.delete(pdfId);
-    }
+    if (pdfId && pendingPdf) pendingPdfs.delete(pdfId);
+    if (imageId && pendingImage) pendingImages.delete(imageId);
 
     res.end();
   } catch (error) {
@@ -820,11 +939,11 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     if (error.status === 401 || error.status === 403) {
       return res.status(error.status).json({ error: 'Invalid API key. Check GROQ_API_KEY and GEMINI_API_KEY in .env.' });
     }
-    res.status(500).json({ error: error.message || 'Could not get a response from AI providers.' });
+    res.status(error.status || 500).json({ error: error.message || 'Could not get a response from AI providers.' });
   }
 });
 
-// DELETE /api/chats/:id/pdf — Detach a PDF from the user's own chat
+// DELETE /api/chats/:id/pdf — Detach PDF from user's chat
 app.delete('/api/chats/:id/pdf', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -849,7 +968,7 @@ app.delete('/api/chats/:id/pdf', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/chats — List ONLY the logged-in user's chats
+// GET /api/chats — List logged-in user's chats
 app.get('/api/chats', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -885,7 +1004,7 @@ app.get('/api/chats', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/chats/:id — Load one chat ONLY if owned by the logged-in user
+// GET /api/chats/:id — Load one chat owned by user
 app.get('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -913,7 +1032,7 @@ app.get('/api/chats/:id', requireAuth, async (req, res) => {
   }
 });
 
-// DELETE /api/chats/:id — Delete one chat ONLY if owned by the logged-in user
+// DELETE /api/chats/:id — Delete one chat owned by user
 app.delete('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;

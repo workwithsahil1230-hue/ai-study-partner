@@ -10,6 +10,10 @@ const messageSchema = new mongoose.Schema({
     type: String,
     default: 'Explain'
   },
+  attachmentName: {
+    type: String,
+    default: ''
+  },
   content: {
     type: String,
     required: true
