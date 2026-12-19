@@ -1586,3 +1586,58 @@ body.drawer-open {
     border-radius: 22px;
   }
 }
+/* ============================================================================
+   CHAT SCROLL FIX (PC & Mobile)
+   ============================================================================ */
+html,
+body {
+  overflow-x: clip;
+}
+
+.response-box {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scrollbar-gutter: stable;
+}
+
+.msg-row {
+  flex-shrink: 0;
+}
+
+.card-top,
+.pdf-banner,
+.input-bar {
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .study-card {
+    height: calc(100dvh - 140px);
+    max-height: calc(100dvh - 140px);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  body.has-chat .study-card {
+    height: calc(100dvh - 86px);
+    max-height: calc(100dvh - 86px);
+    min-height: 0;
+  }
+
+  .response-box {
+    flex: 1 1 0;
+    height: 0;
+    min-height: 0;
+    max-height: none;
+  }
+}
+
+@media (max-width: 560px) {
+  body.has-chat .study-card {
+    height: calc(100dvh - 76px);
+    max-height: calc(100dvh - 76px);
+  }
+}

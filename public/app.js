@@ -74,6 +74,28 @@ const authSubmitBtn = document.getElementById('authSubmitBtn');
 
 const emptyStateHTML = chatBox.innerHTML;
 
+// ============================================================================
+// SMART AUTO-SCROLL (Respects Manual Scroll Up on PC & Mobile)
+// ============================================================================
+let autoScrollEnabled = true;
+
+function isNearBottom(el, threshold = 80) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
+
+function scrollChatToBottom(force = false) {
+  if (!force && !autoScrollEnabled) return;
+  chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+chatBox.addEventListener(
+  'scroll',
+  () => {
+    autoScrollEnabled = isNearBottom(chatBox);
+  },
+  { passive: true }
+);
+
 function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -328,6 +350,7 @@ function applySignedOutState() {
   lastRawAnswer = '';
   pendingPdf = null;
   attachedPdfName = '';
+  autoScrollEnabled = true;
 
   userMenu.hidden = true;
   historyDrawerBtn.hidden = true;
@@ -618,6 +641,7 @@ function startNewChat() {
   lastRawAnswer = '';
   pendingPdf = null;
   attachedPdfName = '';
+  autoScrollEnabled = true;
   copyBtn.hidden = true;
   exportPdfBtn.hidden = true;
   hidePdfBanner();
@@ -880,24 +904,32 @@ function buildFlashcardsElement(data) {
     let touchStartX = 0;
     let swiped = false;
 
-    stage.addEventListener('touchstart', (e) => {
-      touchStartX = e.changedTouches[0].clientX;
-      swiped = false;
-    }, { passive: true });
+    stage.addEventListener(
+      'touchstart',
+      (e) => {
+        touchStartX = e.changedTouches[0].clientX;
+        swiped = false;
+      },
+      { passive: true }
+    );
 
-    stage.addEventListener('touchend', (e) => {
-      const dx = e.changedTouches[0].clientX - touchStartX;
-      if (Math.abs(dx) > 45) {
-        swiped = true;
-        if (dx < 0 && currentIndex < cards.length - 1) {
-          currentIndex++;
-          renderView();
-        } else if (dx > 0 && currentIndex > 0) {
-          currentIndex--;
-          renderView();
+    stage.addEventListener(
+      'touchend',
+      (e) => {
+        const dx = e.changedTouches[0].clientX - touchStartX;
+        if (Math.abs(dx) > 45) {
+          swiped = true;
+          if (dx < 0 && currentIndex < cards.length - 1) {
+            currentIndex++;
+            renderView();
+          } else if (dx > 0 && currentIndex > 0) {
+            currentIndex--;
+            renderView();
+          }
         }
-      }
-    }, { passive: true });
+      },
+      { passive: true }
+    );
 
     stage.addEventListener('click', () => {
       if (swiped) {
@@ -1023,7 +1055,7 @@ function appendMessage(role, content, mode = currentMode, attachmentName = '') {
   row.appendChild(header);
   row.appendChild(bubble);
   chatBox.appendChild(row);
-  chatBox.scrollTop = chatBox.scrollHeight;
+  scrollChatToBottom(role === 'user');
 
   return { bubble, speakBtn };
 }
@@ -1037,7 +1069,9 @@ function buildPrintableHtml() {
 
   const blocks = currentChatMessages.map((msg) => {
     if (msg.role === 'user') {
-      const imgNote = msg.attachmentName ? `<div style="font-size:11px;color:#6e6e73;margin-bottom:4px;">Attached Image: ${escapeHtml(msg.attachmentName)}</div>` : '';
+      const imgNote = msg.attachmentName
+        ? `<div style="font-size:11px;color:#6e6e73;margin-bottom:4px;">Attached Image: ${escapeHtml(msg.attachmentName)}</div>`
+        : '';
       return `
         <div style="margin:18px 0 8px;padding:12px 14px;background:#f5f5f7;border-radius:10px;border-left:4px solid #0071e3;">
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#0071e3;margin-bottom:4px;">Question • ${escapeHtml(msg.mode || 'Explain')}</div>
@@ -1205,6 +1239,7 @@ form.addEventListener('submit', async (e) => {
   askBtn.disabled = true;
   askBtn.textContent = 'Thinking...';
 
+  autoScrollEnabled = true;
   appendMessage('user', displayQuestion, sendMode, imgToAttach?.imageName || '');
   const { bubble: aiBubble, speakBtn } = appendMessage('assistant', '', sendMode);
 
@@ -1272,7 +1307,7 @@ form.addEventListener('submit', async (e) => {
       renderScheduled = true;
       requestAnimationFrame(() => {
         aiBubble.innerHTML = formatMarkdown(fullText);
-        chatBox.scrollTop = chatBox.scrollHeight;
+        scrollChatToBottom();
         renderScheduled = false;
       });
     };
@@ -1300,7 +1335,7 @@ form.addEventListener('submit', async (e) => {
     lastRawAnswer = fullText;
     copyBtn.hidden = false;
     exportPdfBtn.hidden = false;
-    chatBox.scrollTop = chatBox.scrollHeight;
+    scrollChatToBottom();
 
     await loadChatHistory();
   } catch {
@@ -1341,6 +1376,9 @@ async function openChat(chatId) {
       appendMessage(msg.role, msg.content, msg.mode || chat.mode, msg.attachmentName || '');
       if (msg.role === 'assistant') lastRawAnswer = msg.content;
     }
+
+    autoScrollEnabled = true;
+    requestAnimationFrame(() => scrollChatToBottom(true));
 
     setHasChatState(currentChatMessages.length > 0);
     copyBtn.hidden = !lastRawAnswer;
