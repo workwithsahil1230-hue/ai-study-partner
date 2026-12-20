@@ -2174,3 +2174,326 @@ body {
     font-size: 16px;
   }
 }
+/* ============================================================================
+   MULTI-DAY VISUAL LEARNING ROADMAP (Sidebar Timeline + Full Roadmap Board)
+   ============================================================================ */
+.roadmap-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.roadmap-expand-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--accent);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.roadmap-expand-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.roadmap-progress-wrap {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.roadmap-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.roadmap-progress-meta strong {
+  color: var(--text-main);
+}
+
+.roadmap-bar {
+  width: 100%;
+  height: 7px;
+  background: var(--bg-hover);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.roadmap-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--success));
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+
+.day-plan-container {
+  max-height: 540px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+/* Connected Vertical Roadmap Spine */
+.roadmap-timeline {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-left: 4px;
+}
+
+.roadmap-timeline::before {
+  content: '';
+  position: absolute;
+  left: 17px;
+  top: 18px;
+  bottom: 22px;
+  width: 2px;
+  background: var(--border);
+}
+
+.roadmap-day {
+  position: relative;
+}
+
+.roadmap-day-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  position: relative;
+  z-index: 1;
+}
+
+.roadmap-day-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  border: 2px solid var(--accent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.roadmap-day.current-day .roadmap-day-badge {
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.22);
+}
+
+.roadmap-day.done .roadmap-day-badge {
+  background: var(--success);
+  border-color: var(--success);
+  color: #ffffff;
+}
+
+.roadmap-day-title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.roadmap-day-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-main);
+  line-height: 1.2;
+}
+
+.roadmap-day-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.roadmap-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-left: 13px;
+  padding-left: 16px;
+  border-left: 2px dashed var(--border);
+}
+
+.roadmap-day.done .roadmap-steps {
+  border-left-color: var(--success);
+}
+
+.roadmap-step-btn {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.roadmap-step-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  transform: translateX(2px);
+}
+
+.roadmap-step-btn.active {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: 0 4px 14px rgba(0, 113, 227, 0.14);
+}
+
+.roadmap-node {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.roadmap-step-btn.active .roadmap-node {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.roadmap-step-btn.completed .roadmap-node {
+  border-color: var(--success);
+  background: var(--success);
+  color: #ffffff;
+}
+
+.roadmap-step-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.roadmap-step-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.roadmap-step-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+/* Goal Milestone Node */
+.roadmap-goal {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: relative;
+  z-index: 1;
+  padding-top: 2px;
+}
+
+.roadmap-goal-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--bg-subtle);
+  border: 2px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.roadmap-goal.done .roadmap-goal-badge {
+  background: var(--success);
+  border-color: var(--success);
+  color: #ffffff;
+}
+
+.roadmap-skipped-box {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* Full-Screen Visual Roadmap Board Modal */
+.roadmap-modal-card {
+  max-width: 920px;
+  width: 100%;
+  text-align: left;
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.roadmap-board-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+  overflow-y: auto;
+  padding: 2px 4px 6px;
+}
+
+.roadmap-board-day {
+  background: var(--bg-subtle);
+  border: 1.5px solid var(--border);
+  border-radius: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.roadmap-board-day.current-day {
+  border-color: var(--accent);
+}
+
+.roadmap-board-day.done {
+  border-color: var(--success);
+}
+
+.roadmap-board-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.roadmap-board-lessons {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.roadmap-board-lessons .roadmap-step-title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}

@@ -6,7 +6,9 @@
   let ytPlayer = null;
   let ytApiReady = false;
   let ytPlayerReady = false;
+  let iframeLoaded = false;
   let loadedVideoId = null;
+  const syncedCourseIds = new Set();
 
   // DOM Elements
   const viewSwitcher = document.getElementById('viewSwitcher');
@@ -117,6 +119,7 @@
       savedCourses = [];
       activeCourse = null;
       clearVideoPlayer();
+      closeFullRoadmapModal();
       switchView('chat');
     }
   });
@@ -128,7 +131,7 @@
   }
 
   // ============================================================================
-  // 2. RELIABLE DIRECT YOUTUBE IFRAME + JS API SEEKING & TIMESTAMP CAPTURE
+  // 2. EMBEDDED YOUTUBE PLAYER + AUTO-SYNC REAL DURATION
   // ============================================================================
   function loadYouTubeApi() {
     if (window.YT && window.YT.Player) {
@@ -147,11 +150,12 @@
     const params = new URLSearchParams({
       start: String(start),
       rel: '0',
-      modestbranding: '1',
-      enablejsapi: '1',
       playsinline: '1',
-      origin: window.location.origin
+      enablejsapi: '1'
     });
+    if (window.location.protocol.startsWith('http')) {
+      params.set('origin', window.location.origin);
+    }
     if (autoplay) params.set('autoplay', '1');
     return `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
   }
@@ -162,22 +166,45 @@
     }
     ytPlayer = null;
     ytPlayerReady = false;
+    iframeLoaded = false;
     loadedVideoId = null;
     const wrap = document.querySelector('.yt-player-wrap');
     if (wrap) wrap.innerHTML = '<div id="ytPlayerMount"></div>';
   }
 
+  async function syncRealDurationIfNeeded() {
+    if (!activeCourse || !ytPlayer || !ytPlayerReady) return;
+    if (syncedCourseIds.has(activeCourse._id)) return;
+    try {
+      const realDur = Math.floor(Number(ytPlayer.getDuration?.() || 0));
+      const storedDur = Math.floor(Number(activeCourse.durationSeconds || 0));
+      if (realDur >= 60 && Math.abs(realDur - storedDur) > 90) {
+        syncedCourseIds.add(activeCourse._id);
+        const res = await fetch(`/api/courses/${activeCourse._id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ syncDurationSeconds: realDur })
+        });
+        if (res.ok) {
+          activeCourse = await res.json();
+          renderDayPlan();
+          loadCourses();
+        }
+      }
+    } catch {}
+  }
+
   function attachYouTubeApiToIframe() {
-    loadYouTubeApi();
-    if (!ytApiReady || !window.YT?.Player) return;
+    if (!ytApiReady || !iframeLoaded || !window.YT?.Player || ytPlayer) return;
     const iframe = document.getElementById('ytPlayerIframe');
-    if (!iframe || ytPlayer) return;
+    if (!iframe) return;
 
     try {
-      ytPlayer = new window.YT.Player('ytPlayerIframe', {
+      ytPlayer = new window.YT.Player(iframe, {
         events: {
           onReady: () => {
             ytPlayerReady = true;
+            syncRealDurationIfNeeded();
           },
           onError: () => {
             ytPlayerReady = false;
@@ -199,6 +226,7 @@
     }
     ytPlayer = null;
     ytPlayerReady = false;
+    iframeLoaded = false;
     loadedVideoId = videoId;
 
     wrap.innerHTML = '';
@@ -206,12 +234,20 @@
     iframe.id = 'ytPlayerIframe';
     iframe.src = buildEmbedUrl(videoId, startSeconds, autoplay);
     iframe.title = activeCourse?.title || 'YouTube Lesson Player';
+    iframe.width = '100%';
+    iframe.height = '100%';
+    iframe.frameBorder = '0';
     iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
     iframe.referrerPolicy = 'strict-origin-when-cross-origin';
     iframe.allowFullscreen = true;
-    wrap.appendChild(iframe);
 
-    attachYouTubeApiToIframe();
+    iframe.addEventListener('load', () => {
+      iframeLoaded = true;
+      loadYouTubeApi();
+      attachYouTubeApiToIframe();
+    });
+
+    wrap.appendChild(iframe);
   }
 
   window.onYouTubeIframeAPIReady = () => {
@@ -222,7 +258,6 @@
   function mountOrLoadVideo(videoId, startSeconds = 0, autoplay = false) {
     const sec = Math.max(0, Math.floor(Number(startSeconds) || 0));
 
-    // Smooth seek when the same video is already mounted and ready
     if (loadedVideoId === videoId && ytPlayer && ytPlayerReady && typeof ytPlayer.seekTo === 'function') {
       try {
         ytPlayer.seekTo(sec, true);
@@ -231,7 +266,6 @@
       } catch {}
     }
 
-    // Mount direct iframe immediately so the player never stays blank
     createDirectIframe(videoId, sec, autoplay);
   }
 
@@ -333,7 +367,7 @@
     buildCourseBtn.disabled = true;
     buildCourseBtn.textContent = 'Building...';
     buildStatus.hidden = false;
-    buildStatusText.textContent = 'Extracting video info & generating lessons, notes, and quizzes...';
+    buildStatusText.textContent = 'Extracting video info & generating your multi-day roadmap...';
 
     try {
       const res = await fetch('/api/courses/generate', {
@@ -380,41 +414,87 @@
   }
 
   // ============================================================================
-  // 4. DAY-BY-DAY STUDY PLAN & PACE RECALCULATION
+  // 4. ROADMAP BUILDER (All Days Plan + Connected Timeline + Full Roadmap View)
   // ============================================================================
-  function renderDayPlan() {
-    if (!activeCourse) return;
-    curriculumWrap.hidden = false;
-
-    const pace = activeCourse.dailyMinutes || 60;
-    activePacePills.forEach((p) => p.classList.toggle('active', Number(p.dataset.pace) === pace));
-
-    const lessons = activeCourse.lessons || [];
+  function buildRoadmapData(course) {
+    const pace = course.dailyMinutes || 60;
+    const lessons = course.lessons || [];
     const totalMins = lessons.reduce((acc, l) => acc + (l.durationMinutes || 5), 0);
+
     const remainingLessons = lessons
       .map((l, index) => ({ ...l, index }))
       .filter((l) => l.status !== 'known');
-    const remainingMins = remainingLessons.reduce((acc, l) => acc + (l.durationMinutes || 5), 0);
-    const skippedCount = lessons.length - remainingLessons.length;
 
+    const knownLessons = lessons
+      .map((l, index) => ({ ...l, index }))
+      .filter((l) => l.status === 'known');
+
+    const remainingMins = remainingLessons.reduce((acc, l) => acc + (l.durationMinutes || 5), 0);
+    const completedCount = lessons.filter((l) => l.status === 'completed' || l.status === 'known').length;
+    const progressPct = lessons.length ? Math.round((completedCount / lessons.length) * 100) : 0;
+
+    // Group active lessons cleanly across Day 1, Day 2, Day 3...
     const days = [];
     let currentDay = { dayNum: 1, mins: 0, items: [] };
+
     remainingLessons.forEach((lesson) => {
-      if (currentDay.items.length > 0 && currentDay.mins + lesson.durationMinutes > pace) {
+      const dur = Math.max(1, lesson.durationMinutes || 5);
+      if (currentDay.items.length > 0 && currentDay.mins + dur > pace) {
         days.push(currentDay);
         currentDay = { dayNum: days.length + 1, mins: 0, items: [] };
       }
       currentDay.items.push(lesson);
-      currentDay.mins += lesson.durationMinutes;
+      currentDay.mins += dur;
     });
     if (currentDay.items.length > 0) days.push(currentDay);
 
-    const timeComparison =
-      skippedCount > 0
-        ? `<span class="strike-time">${fmtDuration(totalMins)}</span> <strong>${fmtDuration(remainingMins)}</strong> for you • ${days.length} ${days.length === 1 ? 'day' : 'days'}`
-        : `<strong>${fmtDuration(totalMins)}</strong> • ${days.length} ${days.length === 1 ? 'day' : 'days'} at ${pace}m/day`;
+    days.forEach((d) => {
+      d.allDone = d.items.length > 0 && d.items.every((l) => l.status === 'completed');
+      d.isActiveDay = d.items.some((l) => l.index === activeLessonIndex);
+    });
 
-    courseTimeSummary.innerHTML = timeComparison;
+    return {
+      pace,
+      lessons,
+      days,
+      knownLessons,
+      totalMins,
+      remainingMins,
+      completedCount,
+      progressPct
+    };
+  }
+
+  function renderDayPlan() {
+    if (!activeCourse) return;
+    curriculumWrap.hidden = false;
+
+    const rm = buildRoadmapData(activeCourse);
+    activePacePills.forEach((p) => p.classList.toggle('active', Number(p.dataset.pace) === rm.pace));
+
+    const timeComparison =
+      rm.knownLessons.length > 0
+        ? `<span class="strike-time">${fmtDuration(rm.totalMins)}</span> <strong>${fmtDuration(rm.remainingMins)}</strong> • ${rm.days.length} ${rm.days.length === 1 ? 'Day' : 'Days'} Roadmap`
+        : `<strong>${fmtDuration(rm.totalMins)}</strong> • ${rm.days.length} ${rm.days.length === 1 ? 'Day' : 'Days'} Roadmap`;
+
+    courseTimeSummary.innerHTML = `
+      <div class="roadmap-summary-row">
+        <div>${timeComparison}</div>
+        <button type="button" id="expandRoadmapBtn" class="roadmap-expand-btn">Full Map ↗</button>
+      </div>
+      <div class="roadmap-progress-wrap">
+        <div class="roadmap-progress-meta">
+          <span>Course Progress</span>
+          <strong>${rm.progressPct}% (${rm.completedCount}/${rm.lessons.length})</strong>
+        </div>
+        <div class="roadmap-bar">
+          <div class="roadmap-bar-fill" style="width:${rm.progressPct}%;"></div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('expandRoadmapBtn')?.addEventListener('click', openFullRoadmapModal);
+
     openPlacementBtn.hidden = !(activeCourse.placementTest && activeCourse.placementTest.length > 0);
     openPlacementBtn.textContent = activeCourse.placementDone
       ? 'Retake Placement Test'
@@ -422,39 +502,72 @@
 
     dayPlanContainer.innerHTML = '';
 
-    days.forEach((day) => {
-      const group = document.createElement('div');
-      group.className = 'day-group';
-      group.innerHTML = `<div class="day-label">Day ${day.dayNum} <span>${fmtDuration(day.mins)}</span></div>`;
+    // Connected Vertical Roadmap Timeline
+    const timeline = document.createElement('div');
+    timeline.className = 'roadmap-timeline';
+
+    rm.days.forEach((day) => {
+      const dayBlock = document.createElement('div');
+      dayBlock.className = `roadmap-day ${day.allDone ? 'done' : ''} ${day.isActiveDay ? 'current-day' : ''}`;
+
+      const dayHead = document.createElement('div');
+      dayHead.className = 'roadmap-day-head';
+      dayHead.innerHTML = `
+        <span class="roadmap-day-badge">${day.allDone ? '✓' : `D${day.dayNum}`}</span>
+        <div class="roadmap-day-title-wrap">
+          <span class="roadmap-day-name">Day ${day.dayNum}</span>
+          <span class="roadmap-day-sub">${day.items.length} ${day.items.length === 1 ? 'lesson' : 'lessons'} • ${fmtDuration(day.mins)}</span>
+        </div>
+      `;
+      dayBlock.appendChild(dayHead);
+
+      const stepsWrap = document.createElement('div');
+      stepsWrap.className = 'roadmap-steps';
 
       day.items.forEach((lesson) => {
+        const isCurrent = lesson.index === activeLessonIndex;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `lesson-row-btn ${lesson.index === activeLessonIndex ? 'active' : ''} ${lesson.status}`;
+        btn.className = `roadmap-step-btn ${isCurrent ? 'active' : ''} ${lesson.status}`;
         btn.innerHTML = `
-          <span class="lesson-dot">${lesson.status === 'completed' ? '✓' : lesson.index + 1}</span>
-          <span class="lesson-row-info">
-            <span class="lesson-row-title">${esc(lesson.title)}</span>
-            <span class="lesson-row-meta">${fmtTime(lesson.startTime)} • ${lesson.durationMinutes}m</span>
+          <span class="roadmap-node">${lesson.status === 'completed' ? '✓' : lesson.index + 1}</span>
+          <span class="roadmap-step-body">
+            <span class="roadmap-step-title">${esc(lesson.title)}</span>
+            <span class="roadmap-step-meta">${fmtTime(lesson.startTime)} – ${fmtTime(lesson.endTime)} • ${lesson.durationMinutes}m</span>
           </span>
         `;
         btn.addEventListener('click', () => {
           activeLessonIndex = lesson.index;
           renderActiveCourse(true, true);
         });
-        group.appendChild(btn);
+        stepsWrap.appendChild(btn);
       });
 
-      dayPlanContainer.appendChild(group);
+      dayBlock.appendChild(stepsWrap);
+      timeline.appendChild(dayBlock);
     });
 
-    const knownLessons = lessons.map((l, index) => ({ ...l, index })).filter((l) => l.status === 'known');
-    if (knownLessons.length > 0) {
-      const skippedGroup = document.createElement('div');
-      skippedGroup.className = 'day-group';
-      skippedGroup.innerHTML = `<div class="day-label">Known (Skipped) <span>${knownLessons.length}</span></div>`;
+    // Finish Goal Node at the bottom of the roadmap
+    const goalDone = rm.lessons.length > 0 && rm.completedCount === rm.lessons.length;
+    const goalBlock = document.createElement('div');
+    goalBlock.className = `roadmap-goal ${goalDone ? 'done' : ''}`;
+    goalBlock.innerHTML = `
+      <span class="roadmap-goal-badge">${goalDone ? '✓' : '★'}</span>
+      <div class="roadmap-day-title-wrap">
+        <span class="roadmap-day-name">${goalDone ? 'Course Mastered!' : 'Goal: Finish Course'}</span>
+        <span class="roadmap-day-sub">${rm.days.length} ${rm.days.length === 1 ? 'day' : 'days'} total at ${rm.pace}m/day</span>
+      </div>
+    `;
+    timeline.appendChild(goalBlock);
+    dayPlanContainer.appendChild(timeline);
 
-      knownLessons.forEach((lesson) => {
+    // Skipped / Known Lessons Section
+    if (rm.knownLessons.length > 0) {
+      const skippedWrap = document.createElement('div');
+      skippedWrap.className = 'roadmap-skipped-box';
+      skippedWrap.innerHTML = `<div class="day-label">Known (Skipped) <span>${rm.knownLessons.length}</span></div>`;
+
+      rm.knownLessons.forEach((lesson) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = `lesson-row-btn known ${lesson.index === activeLessonIndex ? 'active' : ''}`;
@@ -462,18 +575,107 @@
           <span class="lesson-dot">★</span>
           <span class="lesson-row-info">
             <span class="lesson-row-title">${esc(lesson.title)}</span>
-            <span class="lesson-row-meta">Skipped by placement • Click to view</span>
+            <span class="lesson-row-meta">${fmtTime(lesson.startTime)} • Skipped by placement</span>
           </span>
         `;
         btn.addEventListener('click', () => {
           activeLessonIndex = lesson.index;
           renderActiveCourse(true, true);
         });
-        skippedGroup.appendChild(btn);
+        skippedWrap.appendChild(btn);
       });
 
-      dayPlanContainer.appendChild(skippedGroup);
+      dayPlanContainer.appendChild(skippedWrap);
     }
+  }
+
+  // Full-Screen Visual Roadmap Overlay (Shows All Days Side-by-Side on PC)
+  function closeFullRoadmapModal() {
+    document.getElementById('fullRoadmapModal')?.remove();
+  }
+
+  function openFullRoadmapModal() {
+    if (!activeCourse) return;
+    closeFullRoadmapModal();
+
+    const rm = buildRoadmapData(activeCourse);
+    const overlay = document.createElement('div');
+    overlay.id = 'fullRoadmapModal';
+    overlay.className = 'auth-overlay';
+
+    const card = document.createElement('div');
+    card.className = 'auth-card roadmap-modal-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+
+    card.innerHTML = `
+      <div class="placement-modal-head">
+        <div>
+          <span class="history-mode">${rm.days.length}-Day Learning Roadmap • ${rm.pace}m/day</span>
+          <h2>${esc(activeCourse.title)}</h2>
+        </div>
+        <button type="button" class="pdf-remove-btn" id="closeFullRoadmapBtn" aria-label="Close">×</button>
+      </div>
+      <div class="roadmap-progress-wrap" style="margin-bottom:16px;">
+        <div class="roadmap-progress-meta">
+          <span>Overall Completion</span>
+          <strong>${rm.progressPct}% (${rm.completedCount} of ${rm.lessons.length} lessons)</strong>
+        </div>
+        <div class="roadmap-bar">
+          <div class="roadmap-bar-fill" style="width:${rm.progressPct}%;"></div>
+        </div>
+      </div>
+      <div class="roadmap-board-grid" id="roadmapBoardGrid"></div>
+    `;
+
+    const grid = card.querySelector('#roadmapBoardGrid');
+
+    rm.days.forEach((day) => {
+      const col = document.createElement('div');
+      col.className = `roadmap-board-day ${day.allDone ? 'done' : ''} ${day.isActiveDay ? 'current-day' : ''}`;
+      col.innerHTML = `
+        <div class="roadmap-board-head">
+          <span class="roadmap-day-badge">${day.allDone ? '✓' : `D${day.dayNum}`}</span>
+          <div>
+            <div class="roadmap-day-name">Day ${day.dayNum}</div>
+            <div class="roadmap-day-sub">${fmtDuration(day.mins)} total</div>
+          </div>
+        </div>
+      `;
+
+      const list = document.createElement('div');
+      list.className = 'roadmap-board-lessons';
+
+      day.items.forEach((lesson) => {
+        const itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.className = `roadmap-step-btn ${lesson.index === activeLessonIndex ? 'active' : ''} ${lesson.status}`;
+        itemBtn.innerHTML = `
+          <span class="roadmap-node">${lesson.status === 'completed' ? '✓' : lesson.index + 1}</span>
+          <span class="roadmap-step-body">
+            <span class="roadmap-step-title">${esc(lesson.title)}</span>
+            <span class="roadmap-step-meta">${fmtTime(lesson.startTime)} – ${fmtTime(lesson.endTime)} • ${lesson.durationMinutes}m</span>
+          </span>
+        `;
+        itemBtn.addEventListener('click', () => {
+          activeLessonIndex = lesson.index;
+          closeFullRoadmapModal();
+          renderActiveCourse(true, true);
+        });
+        list.appendChild(itemBtn);
+      });
+
+      col.appendChild(list);
+      grid.appendChild(col);
+    });
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    card.querySelector('#closeFullRoadmapBtn').addEventListener('click', closeFullRoadmapModal);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) closeFullRoadmapModal();
+    });
   }
 
   activePacePills.forEach((pill) => {
@@ -504,9 +706,8 @@
 
     const lesson = activeCourse.lessons[activeLessonIndex];
     const startSec = Math.max(0, Math.floor(Number(lesson.startTime) || 0));
-    const ytDirectUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(activeCourse.videoId)}&t=${startSec}s`;
 
-    activeCourseChannel.innerHTML = `${esc(activeCourse.title)} • Lesson ${activeLessonIndex + 1} of ${activeCourse.lessons.length} • <a href="${ytDirectUrl}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;">Open on YouTube ↗</a>`;
+    activeCourseChannel.textContent = `${activeCourse.title} • Lesson ${activeLessonIndex + 1} of ${activeCourse.lessons.length}`;
     activeLessonTitle.textContent = lesson.title;
 
     toggleCompleteBtn.textContent =

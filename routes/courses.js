@@ -7,7 +7,11 @@ import { fetchYouTubeVideoInfo, formatSeconds } from '../utils/youtube.js';
 
 function buildCoursePrompt(info, manualNotes = '') {
   const totalMins = Math.max(5, Math.round(info.durationSeconds / 60));
-  const targetLessons = Math.min(7, Math.max(4, Math.round(totalMins / 15)));
+  let targetLessons = 4;
+  if (totalMins > 200) targetLessons = 8;
+  else if (totalMins > 120) targetLessons = 7;
+  else if (totalMins > 60) targetLessons = 6;
+  else if (totalMins > 25) targetLessons = 5;
 
   let sourceMaterial = '';
   if (info.chapters.length > 0) {
@@ -22,7 +26,7 @@ function buildCoursePrompt(info, manualNotes = '') {
   }
 
   return `You are an expert curriculum designer.
-Turn this YouTube video into a structured, self-paced mini-course.
+Turn this YouTube video into a structured, self-paced mini-course covering the ENTIRE video from 0 to ${info.durationSeconds} seconds.
 
 Video Title: ${info.title}
 Channel: ${info.channel}
@@ -31,10 +35,11 @@ Total Duration: ${formatSeconds(info.durationSeconds)} (${info.durationSeconds} 
 ${sourceMaterial || 'No transcript was available; design a thorough lesson breakdown for this exact topic and divide timestamps evenly from 0 to ' + info.durationSeconds + ' seconds.'}
 
 Rules:
-- Create exactly ${targetLessons} sequential lessons covering 0 to ${info.durationSeconds} seconds.
+- Create exactly ${targetLessons} sequential lessons covering the ENTIRE video from startTime 0 to final endTime ${info.durationSeconds}.
+- Make sure lesson timestamps cover the whole video proportionally (do not stop early).
 - Keep each lesson's "notes" concise (3-4 short bullet points + 1 bold takeaway). Use single quotes instead of double quotes inside prose.
-- Include 2 short multiple-choice quiz questions per lesson with a numeric "timestamp" (in seconds, between startTime and endTime).
-- Include a "placementTest" array with 1 short diagnostic question per lesson (up to 5 questions).
+- Include 2 short multiple-choice quiz questions per lesson with a numeric "timestamp" (in seconds, between that lesson's startTime and endTime).
+- Include a "placementTest" array with 1 short diagnostic question per lesson (up to 6 questions).
 - Output ONLY a single strictly valid JSON object matching this schema:
 
 {
@@ -51,8 +56,8 @@ Rules:
     {
       "title": "Lesson Title",
       "startTime": 0,
-      "endTime": 360,
-      "durationMinutes": 6,
+      "endTime": 1800,
+      "durationMinutes": 30,
       "notes": "### Core Concept\\n- Point 1\\n- Point 2\\n\\n**Takeaway:** One-line summary.",
       "quiz": [
         {
@@ -60,7 +65,7 @@ Rules:
           "options": ["Option A", "Option B", "Option C", "Option D"],
           "correctIndex": 1,
           "explanation": "Brief reason why this is correct.",
-          "timestamp": 120
+          "timestamp": 420
         }
       ]
     }
@@ -86,12 +91,62 @@ function parseJsonObject(raw) {
   try {
     return JSON.parse(candidate);
   } catch {
-    // Repair common LLM JSON slips (trailing commas, stray control chars)
     const repaired = candidate
       .replace(/,\s*([}\]])/g, '$1')
       .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ');
     return JSON.parse(repaired);
   }
+}
+
+function rescaleLessonsToDuration(lessons, targetDurationSec) {
+  const maxSec = Math.max(60, Math.floor(Number(targetDurationSec) || 1800));
+  const count = lessons.length;
+  if (count === 0) return lessons;
+
+  const lastEnd = Number(lessons[count - 1]?.endTime) || 0;
+  const shouldEvenlyDistribute = lastEnd <= 0 || lastEnd < maxSec * 0.25;
+  const ratio = shouldEvenlyDistribute ? 1 : maxSec / lastEnd;
+  const chunk = Math.floor(maxSec / count);
+
+  return lessons.map((lesson, idx) => {
+    const startTime = shouldEvenlyDistribute
+      ? idx * chunk
+      : Math.max(0, Math.min(maxSec - 10, Math.round((Number(lesson.startTime) || 0) * ratio)));
+
+    const endTime =
+      idx === count - 1
+        ? maxSec
+        : shouldEvenlyDistribute
+          ? (idx + 1) * chunk
+          : Math.max(startTime + 30, Math.min(maxSec, Math.round((Number(lesson.endTime) || (idx + 1) * chunk) * ratio)));
+
+    const durationMinutes = Math.max(1, Math.round((endTime - startTime) / 60));
+
+    const quiz = (lesson.quiz || []).map((q) => {
+      const oldTs = Number(q.timestamp) || startTime;
+      const scaledTs = shouldEvenlyDistribute
+        ? startTime + Math.floor((endTime - startTime) * 0.35)
+        : Math.round(oldTs * ratio);
+      const clampedTs = Math.max(startTime, Math.min(endTime, scaledTs));
+      return {
+        question: q.question,
+        options: q.options,
+        correctIndex: q.correctIndex,
+        explanation: q.explanation,
+        timestamp: clampedTs
+      };
+    });
+
+    return {
+      title: lesson.title,
+      startTime,
+      endTime,
+      durationMinutes,
+      status: lesson.status || 'todo',
+      notes: lesson.notes,
+      quiz
+    };
+  });
 }
 
 function sanitizeCourseData(aiData, info, dailyMinutes) {
@@ -104,15 +159,12 @@ function sanitizeCourseData(aiData, info, dailyMinutes) {
 
   const chunk = Math.floor(maxSec / rawLessons.length);
 
-  const lessons = rawLessons.map((lesson, idx) => {
+  let lessons = rawLessons.map((lesson, idx) => {
     const startTime = Math.max(0, Math.min(maxSec - 10, Math.floor(Number(lesson.startTime) || idx * chunk)));
     const fallbackEnd = idx === rawLessons.length - 1 ? maxSec : Math.min(maxSec, (idx + 1) * chunk);
     const rawEnd = Math.floor(Number(lesson.endTime) || fallbackEnd);
     const endTime = rawEnd > startTime ? Math.min(maxSec, rawEnd) : fallbackEnd;
-    const durationMinutes = Math.max(
-      1,
-      Math.round(Number(lesson.durationMinutes) || (endTime - startTime) / 60 || 5)
-    );
+    const durationMinutes = Math.max(1, Math.round((endTime - startTime) / 60));
 
     const quiz = Array.isArray(lesson.quiz)
       ? lesson.quiz
@@ -136,6 +188,12 @@ function sanitizeCourseData(aiData, info, dailyMinutes) {
       quiz
     };
   });
+
+  // Ensure lessons cover the true full duration of the video
+  const finalEnd = lessons[lessons.length - 1]?.endTime || 0;
+  if (finalEnd < maxSec * 0.75) {
+    lessons = rescaleLessonsToDuration(lessons, maxSec);
+  }
 
   const placementTest = Array.isArray(aiData.placementTest)
     ? aiData.placementTest
@@ -220,7 +278,6 @@ export default function createCoursesRouter({ requireAuth, isMongoConnectedFn, g
     }
   });
 
-  // POST /api/courses/generate — Strict JSON mode + automatic backup provider retry
   router.post('/generate', requireAuth, async (req, res) => {
     try {
       const { url, dailyMinutes = 60, manualNotes = '' } = req.body;
@@ -232,7 +289,6 @@ export default function createCoursesRouter({ requireAuth, isMongoConnectedFn, g
       const prompt = buildCoursePrompt(info, String(manualNotes || '').trim());
 
       let parsed = null;
-      let lastParseErr = null;
       let preferProvider = 'groq';
 
       for (let attempt = 1; attempt <= 2; attempt++) {
@@ -246,16 +302,13 @@ export default function createCoursesRouter({ requireAuth, isMongoConnectedFn, g
           console.log(`Generated course "${info.title}" via ${provider.toUpperCase()} (${modelName}) on attempt ${attempt}`);
           break;
         } catch (parseErr) {
-          lastParseErr = parseErr;
           console.warn(`Course JSON parse failed on attempt ${attempt} (${provider}): ${parseErr.message}`);
           preferProvider = provider === 'groq' ? 'gemini' : 'groq';
         }
       }
 
       if (!parsed) {
-        throw new Error(
-          'AI returned a malformed course structure for this video. Please click Build Course again.'
-        );
+        throw new Error('AI returned a malformed course structure for this video. Please click Build Course again.');
       }
 
       const coursePayload = sanitizeCourseData(parsed, info, dailyMinutes);
@@ -307,7 +360,7 @@ export default function createCoursesRouter({ requireAuth, isMongoConnectedFn, g
     try {
       const { id } = req.params;
       const userId = req.user.id;
-      const { dailyMinutes, lessonUpdate, placementKnownIndices } = req.body;
+      const { dailyMinutes, lessonUpdate, placementKnownIndices, syncDurationSeconds } = req.body;
 
       let course = null;
       if (isMongoConnectedFn()) {
@@ -321,6 +374,14 @@ export default function createCoursesRouter({ requireAuth, isMongoConnectedFn, g
 
       if ([30, 60, 90, 120].includes(Number(dailyMinutes))) {
         course.dailyMinutes = Number(dailyMinutes);
+      }
+
+      if (Number(syncDurationSeconds) >= 60) {
+        const realSec = Math.floor(Number(syncDurationSeconds));
+        if (Math.abs(realSec - (course.durationSeconds || 0)) > 60) {
+          course.durationSeconds = realSec;
+          course.lessons = rescaleLessonsToDuration(course.lessons, realSec);
+        }
       }
 
       if (lessonUpdate && typeof lessonUpdate.index === 'number') {

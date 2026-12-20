@@ -56,6 +56,15 @@ function parseTimestampToSeconds(ts) {
   return 0;
 }
 
+function parseIsoDuration(iso = '') {
+  const match = String(iso).match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!match) return 0;
+  const h = Number(match[1] || 0);
+  const m = Number(match[2] || 0);
+  const s = Number(match[3] || 0);
+  return h * 3600 + m * 60 + s;
+}
+
 function extractChaptersFromText(text = '') {
   const chapters = [];
   const lines = text.split(/\r?\n/);
@@ -72,11 +81,11 @@ function extractChaptersFromText(text = '') {
   return chapters.length >= 2 ? chapters : [];
 }
 
-function sampleLinesEvenly(lines, maxChars = 13500) {
+function sampleLinesEvenly(lines, maxChars = 10000) {
   const joined = lines.join('\n');
   if (joined.length <= maxChars) return joined;
 
-  const step = Math.ceil(lines.length / 220);
+  const step = Math.ceil(lines.length / 180);
   const sampled = [];
   let charCount = 0;
 
@@ -89,6 +98,32 @@ function sampleLinesEvenly(lines, maxChars = 13500) {
   return sampled.join('\n');
 }
 
+async function fetchTranscriptFromTracks(tracks = []) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return '';
+  const chosen =
+    tracks.find((t) => /^en/i.test(t.languageCode || '') && !t.kind) ||
+    tracks.find((t) => /^en/i.test(t.languageCode || '')) ||
+    tracks[0];
+
+  if (!chosen?.baseUrl) return '';
+  try {
+    const capRes = await fetch(chosen.baseUrl);
+    if (!capRes.ok) return '';
+    const xml = await capRes.text();
+    const lines = [];
+    const tagRegex = /<text start="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g;
+    let m;
+    while ((m = tagRegex.exec(xml)) !== null) {
+      const startSec = Math.floor(Number(m[1]) || 0);
+      const clean = decodeHtmlEntities(m[2]);
+      if (clean) lines.push(`[${formatSeconds(startSec)}] ${clean}`);
+    }
+    return lines.length > 0 ? sampleLinesEvenly(lines) : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function fetchYouTubeVideoInfo(rawUrl) {
   const videoId = extractVideoId(rawUrl);
   if (!videoId) {
@@ -98,11 +133,11 @@ export async function fetchYouTubeVideoInfo(rawUrl) {
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   let title = 'YouTube Study Course';
   let channel = 'YouTube';
-  let durationSeconds = 1800; // Default 30m if metadata blocked
+  let durationSeconds = 0;
   let chapters = [];
   let transcript = '';
 
-  // 1. Reliable Metadata via YouTube oEmbed (no API key required)
+  // 1. Reliable Title & Channel via oEmbed
   try {
     const oembedRes = await fetch(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`
@@ -114,67 +149,105 @@ export async function fetchYouTubeVideoInfo(rawUrl) {
     }
   } catch {}
 
-  // 2. Fetch watch page to extract exact duration, chapters, and caption track
+  // 2. Innertube Player API (Most reliable for exact duration, chapters & captions)
   try {
-    const pageRes = await fetch(`${canonicalUrl}&hl=en`, {
+    const itRes = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9'
-      }
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip'
+      },
+      body: JSON.stringify({
+        videoId,
+        context: {
+          client: {
+            clientName: 'ANDROID',
+            clientVersion: '19.09.37',
+            hl: 'en',
+            gl: 'US'
+          }
+        }
+      })
     });
 
-    if (pageRes.ok) {
-      const html = await pageRes.text();
-
-      const durMatch = html.match(/"lengthSeconds":"(\d+)"/);
-      if (durMatch) {
-        const parsedDur = Number(durMatch[1]);
-        if (parsedDur > 0) durationSeconds = parsedDur;
+    if (itRes.ok) {
+      const data = await itRes.json();
+      const details = data?.videoDetails || {};
+      if (details.title) title = details.title;
+      if (details.author) channel = details.author;
+      if (Number(details.lengthSeconds) > 0) {
+        durationSeconds = Math.floor(Number(details.lengthSeconds));
       }
-
-      const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
-      if (descMatch) {
-        try {
-          const decodedDesc = JSON.parse(`"${descMatch[1]}"`);
-          chapters = extractChaptersFromText(decodedDesc);
-        } catch {}
+      if (details.shortDescription) {
+        chapters = extractChaptersFromText(details.shortDescription);
       }
-
-      const tracksMatch = html.match(/"captionTracks":(\[.*?\])(?=,"audioTracks"|,"translationLanguages"|\})/);
-      if (tracksMatch) {
-        try {
-          const tracks = JSON.parse(tracksMatch[1]);
-          const chosen =
-            tracks.find((t) => /^en/i.test(t.languageCode || '') && !t.kind) ||
-            tracks.find((t) => /^en/i.test(t.languageCode || '')) ||
-            tracks[0];
-
-          if (chosen?.baseUrl) {
-            const capRes = await fetch(chosen.baseUrl);
-            if (capRes.ok) {
-              const xml = await capRes.text();
-              const lines = [];
-              const tagRegex = /<text start="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g;
-              let m;
-              while ((m = tagRegex.exec(xml)) !== null) {
-                const startSec = Math.floor(Number(m[1]) || 0);
-                const clean = decodeHtmlEntities(m[2]);
-                if (clean) {
-                  lines.push(`[${formatSeconds(startSec)}] ${clean}`);
-                }
-              }
-              if (lines.length > 0) {
-                transcript = sampleLinesEvenly(lines);
-              }
-            }
-          }
-        } catch {}
+      const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+      if (tracks.length > 0) {
+        transcript = await fetchTranscriptFromTracks(tracks);
       }
     }
   } catch (err) {
-    console.log('YouTube watch page fetch skipped:', err.message);
+    console.log('Innertube fetch skipped:', err.message);
   }
+
+  // 3. Fallback: Watch page HTML scraping (if duration or captions still missing)
+  if (!durationSeconds || !transcript) {
+    try {
+      const pageRes = await fetch(`${canonicalUrl}&hl=en`, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9'
+        }
+      });
+
+      if (pageRes.ok) {
+        const html = await pageRes.text();
+
+        if (!durationSeconds) {
+          const durMatch = html.match(/"lengthSeconds":"(\d+)"/);
+          const approxMatch = html.match(/"approxDurationMs":"(\d+)"/);
+          const metaMatch = html.match(/itemprop="duration"\s+content="(PT[^"]+)"/i);
+
+          if (durMatch && Number(durMatch[1]) > 0) {
+            durationSeconds = Math.floor(Number(durMatch[1]));
+          } else if (approxMatch && Number(approxMatch[1]) > 0) {
+            durationSeconds = Math.floor(Number(approxMatch[1]) / 1000);
+          } else if (metaMatch) {
+            durationSeconds = parseIsoDuration(metaMatch[1]);
+          }
+        }
+
+        if (chapters.length === 0) {
+          const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
+          if (descMatch) {
+            try {
+              chapters = extractChaptersFromText(JSON.parse(`"${descMatch[1]}"`));
+            } catch {}
+          }
+        }
+
+        if (!transcript) {
+          const tracksMatch = html.match(
+            /"captionTracks":(\[.*?\])(?=,"audioTracks"|,"translationLanguages"|\})/
+          );
+          if (tracksMatch) {
+            try {
+              transcript = await fetchTranscriptFromTracks(JSON.parse(tracksMatch[1]));
+            } catch {}
+          }
+        }
+      }
+    } catch (err) {
+      console.log('Watch page fetch skipped:', err.message);
+    }
+  }
+
+  if (!durationSeconds || durationSeconds < 60) {
+    durationSeconds = 1800; // Final fallback only if YouTube blocked every check
+  }
+
+  console.log(`YouTube metadata: "${title}" (${formatSeconds(durationSeconds)}, ${chapters.length} chapters)`);
 
   return {
     videoId,
