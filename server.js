@@ -11,6 +11,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import Chat from './models/chat.js';
 import User from './models/User.js';
+import createCoursesRouter from './routes/courses.js';
 
 dotenv.config();
 
@@ -274,7 +275,6 @@ function buildUserPrompt(mode, question, isFollowUp, pdfName = '', pdfText = '',
     contextBlock += `Carefully read any handwriting, equations, diagrams, or textbook text in the attached image and base your response on it.\n\n`;
   }
 
-  // Interactive Quiz Mode — strict JSON schema for clickable UI cards
   if (mode === 'Quiz') {
     return `${contextBlock}Create a 4-question multiple-choice quiz based on the request${isFollowUp ? ' and our conversation' : ''}.
 Return ONLY valid JSON (no markdown fences, no extra text before or after) in this exact structure:
@@ -294,7 +294,6 @@ Return ONLY valid JSON (no markdown fences, no extra text before or after) in th
 Request: ${question}`;
   }
 
-  // Interactive Flashcards Mode — strict JSON schema for 3D flippable cards
   if (mode === 'Flashcards') {
     return `${contextBlock}Create 6 high-yield active-recall flashcards based on the request${isFollowUp ? ' and our conversation' : ''}.
 Return ONLY valid JSON (no markdown fences, no extra text before or after) in this exact structure:
@@ -394,29 +393,52 @@ function getGroqFastExtras(modelName) {
   return null;
 }
 
-async function openGroqStream(history, prompt) {
+async function openGroqStream(history, prompt, options = {}) {
   if (!groqApiKey) return null;
 
   const models = await getGroqModels();
   let lastError = null;
+  const jsonMode = Boolean(options.jsonMode);
+
+  const systemMsg = jsonMode
+    ? 'You are an expert curriculum designer. Always respond with a single strictly valid JSON object and nothing else.'
+    : 'You are a clear, concise, supportive AI Study Partner.';
 
   const messages = [
-    { role: 'system', content: 'You are a clear, concise, supportive AI Study Partner.' },
+    { role: 'system', content: systemMsg },
     ...history.map((m) => ({ role: m.role, content: m.content })),
     { role: 'user', content: prompt }
   ];
 
   for (const modelName of models) {
     const fastExtras = getGroqFastExtras(modelName);
-    const variants = fastExtras ? [fastExtras, null] : [null];
+    const jsonExtras = jsonMode ? { response_format: { type: 'json_object' } } : {};
 
-    for (const extras of variants) {
+    // Try with strict JSON + fast extras first, then fallback smoothly if a model rejects an extra param
+    const variants = [];
+    if (fastExtras && jsonMode) {
+      variants.push({ ...fastExtras, ...jsonExtras });
+      variants.push({ ...jsonExtras });
+      variants.push({ ...fastExtras });
+      variants.push({});
+    } else if (fastExtras) {
+      variants.push({ ...fastExtras });
+      variants.push({});
+    } else if (jsonMode) {
+      variants.push({ ...jsonExtras });
+      variants.push({});
+    } else {
+      variants.push({});
+    }
+
+    for (let i = 0; i < variants.length; i++) {
       const body = {
         model: modelName,
         messages,
-        temperature: 0.4,
+        temperature: jsonMode ? 0.2 : 0.4,
+        max_tokens: jsonMode ? 6000 : 2500,
         stream: true,
-        ...(extras || {})
+        ...variants[i]
       };
 
       const upstream = await fetch(`${GROQ_BASE}/chat/completions`, {
@@ -440,7 +462,7 @@ async function openGroqStream(history, prompt) {
       } catch {}
 
       lastError = { status: upstream.status, message: errMsg };
-      if (upstream.status === 400 && extras) continue;
+      if (upstream.status === 400 && i < variants.length - 1) continue;
       console.log(`Groq skipping ${modelName} (${upstream.status}): ${errMsg}`);
       break;
     }
@@ -549,14 +571,14 @@ function pinGeminiModel(modelName) {
   cachedGeminiModels = [modelName, ...cachedGeminiModels.filter((m) => m !== modelName)];
 }
 
-async function openGeminiStream(history, prompt, imageAttachment = null) {
+async function openGeminiStream(history, prompt, imageAttachment = null, options = {}) {
   if (!geminiApiKey) return null;
 
+  const jsonMode = Boolean(options.jsonMode);
   let models = await getGeminiModels();
-  // Vision requires Gemini multimodal models (exclude text-only Gemma models)
-  if (imageAttachment) {
-    const visionModels = models.filter((m) => /^gemini/i.test(m));
-    if (visionModels.length > 0) models = visionModels;
+  if (imageAttachment || jsonMode) {
+    const geminiOnly = models.filter((m) => /^gemini/i.test(m));
+    if (geminiOnly.length > 0) models = geminiOnly;
   }
 
   let lastError = null;
@@ -581,9 +603,28 @@ async function openGeminiStream(history, prompt, imageAttachment = null) {
 
   for (const modelName of models) {
     const fastConfig = getGeminiFastConfig(modelName);
-    const configs = fastConfig ? [fastConfig, null] : [null];
+    const jsonBase = jsonMode
+      ? { responseMimeType: 'application/json', maxOutputTokens: 8192, temperature: 0.2 }
+      : {};
 
-    for (const generationConfig of configs) {
+    const configs = [];
+    if (fastConfig && jsonMode) {
+      configs.push({ ...fastConfig, ...jsonBase });
+      configs.push({ ...jsonBase });
+      configs.push({ ...fastConfig });
+      configs.push(null);
+    } else if (fastConfig) {
+      configs.push({ ...fastConfig });
+      configs.push(null);
+    } else if (jsonMode) {
+      configs.push({ ...jsonBase });
+      configs.push(null);
+    } else {
+      configs.push(null);
+    }
+
+    for (let i = 0; i < configs.length; i++) {
+      const generationConfig = configs[i];
       const body = { contents };
       if (generationConfig) body.generationConfig = generationConfig;
 
@@ -609,7 +650,7 @@ async function openGeminiStream(history, prompt, imageAttachment = null) {
       } catch {}
 
       lastError = { status: upstream.status, message: errMsg };
-      if (upstream.status === 400 && generationConfig) continue;
+      if (upstream.status === 400 && i < configs.length - 1) continue;
       console.log(`Gemini skipping ${modelName} (${upstream.status}): ${errMsg}`);
       break;
     }
@@ -656,42 +697,88 @@ async function pipeGeminiSSE(upstream, res) {
   return fullAnswer;
 }
 
-async function openBestAIStream(history, prompt, imageAttachment = null) {
-  // Always route image/handwritten-note uploads directly to Gemini Vision
+async function openBestAIStream(history, prompt, imageAttachment = null, options = {}) {
   if (imageAttachment) {
     if (!geminiApiKey) {
       throw { status: 400, message: 'GEMINI_API_KEY is required in .env to analyze uploaded images.' };
     }
-    return await openGeminiStream(history, prompt, imageAttachment);
+    return await openGeminiStream(history, prompt, imageAttachment, options);
   }
+
+  const order =
+    options.preferProvider === 'gemini'
+      ? ['gemini', 'groq']
+      : ['groq', 'gemini'];
 
   let lastError = null;
 
-  if (groqApiKey) {
-    try {
-      return await openGroqStream(history, prompt);
-    } catch (err) {
-      lastError = err;
-      console.log(`Groq unavailable (${err.status || err.message}). Falling back to Gemini...`);
+  for (const provider of order) {
+    if (provider === 'groq' && groqApiKey) {
+      try {
+        return await openGroqStream(history, prompt, options);
+      } catch (err) {
+        lastError = err;
+        console.log(`Groq unavailable (${err.status || err.message}). Trying backup provider...`);
+      }
     }
-  }
-
-  if (geminiApiKey) {
-    try {
-      return await openGeminiStream(history, prompt);
-    } catch (err) {
-      lastError = err;
+    if (provider === 'gemini' && geminiApiKey) {
+      try {
+        return await openGeminiStream(history, prompt, null, options);
+      } catch (err) {
+        lastError = err;
+        console.log(`Gemini unavailable (${err.status || err.message}). Trying backup provider...`);
+      }
     }
   }
 
   throw lastError || { status: 500, message: 'No AI API key configured in .env.' };
 }
 
-// ============================================================================
-// PROTECTED UPLOAD & CHAT HISTORY API ROUTES (Per-User Isolated)
-// ============================================================================
+// Non-streaming helper used by YouTube Courses generator (supports strict JSON mode)
+async function generateAIText(prompt, options = {}) {
+  const { provider, modelName, upstream } = await openBestAIStream([], prompt, null, options);
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
 
-// POST /api/upload-pdf — Extract text from uploaded PDF
+  const parseLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+
+    try {
+      const parsed = JSON.parse(payload);
+      if (provider === 'groq') {
+        fullText += parsed.choices?.[0]?.delta?.content || '';
+      } else {
+        const parts = parsed.candidates?.[0]?.content?.parts || [];
+        for (const p of parts) {
+          if (p.text && !p.thought) fullText += p.text;
+        }
+      }
+    } catch {}
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) parseLine(line);
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) parseLine(buffer);
+
+  return { text: fullText, provider, modelName };
+}
+
+// ============================================================================
+// PROTECTED UPLOAD, CHAT HISTORY & COURSES API ROUTES
+// ============================================================================
 app.post('/api/upload-pdf', requireAuth, (req, res) => {
   pdfUpload.single('pdf')(req, res, async (err) => {
     if (err) {
@@ -738,7 +825,6 @@ app.post('/api/upload-pdf', requireAuth, (req, res) => {
   });
 });
 
-// POST /api/upload-image — Stage an image/handwritten note for Gemini Vision
 app.post('/api/upload-image', requireAuth, (req, res) => {
   imageUpload.single('image')(req, res, (err) => {
     if (err) {
@@ -768,7 +854,6 @@ app.post('/api/upload-image', requireAuth, (req, res) => {
   });
 });
 
-// POST /api/chat — Stream reply (with optional PDF or Image) and persist per user
 app.post('/api/chat', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -777,7 +862,6 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     const validModes = ['Explain', 'Summary', 'Quiz', 'Flashcards'];
     const safeMode = validModes.includes(mode) ? mode : 'Explain';
 
-    // Resolve optional uploaded image (scoped strictly to current user)
     const rawPendingImg = imageId ? pendingImages.get(imageId) : null;
     const pendingImage = rawPendingImg && rawPendingImg.userId === userId ? rawPendingImg : null;
 
@@ -827,7 +911,8 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     const { provider, modelName, upstream } = await openBestAIStream(
       previousMessages,
       prompt,
-      pendingImage
+      pendingImage,
+      { jsonMode: safeMode === 'Quiz' || safeMode === 'Flashcards' }
     );
     console.log(
       `Streaming via ${provider.toUpperCase()} (${modelName})${pendingImage ? ' [VISION]' : ''} for ${req.user.email}`
@@ -943,7 +1028,6 @@ app.post('/api/chat', requireAuth, async (req, res) => {
   }
 });
 
-// DELETE /api/chats/:id/pdf — Detach PDF from user's chat
 app.delete('/api/chats/:id/pdf', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -968,7 +1052,6 @@ app.delete('/api/chats/:id/pdf', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/chats — List logged-in user's chats
 app.get('/api/chats', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -1004,7 +1087,6 @@ app.get('/api/chats', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/chats/:id — Load one chat owned by user
 app.get('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -1032,7 +1114,6 @@ app.get('/api/chats/:id', requireAuth, async (req, res) => {
   }
 });
 
-// DELETE /api/chats/:id — Delete one chat owned by user
 app.delete('/api/chats/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -1053,7 +1134,16 @@ app.delete('/api/chats/:id', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/status — Public health check
+app.use(
+  '/api/courses',
+  createCoursesRouter({
+    requireAuth,
+    isMongoConnectedFn: () => isMongoConnected,
+    generateAIText,
+    DATA_DIR
+  })
+);
+
 app.get('/api/status', (req, res) => {
   const providers = [];
   if (groqApiKey) providers.push('Groq');

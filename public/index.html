@@ -15,6 +15,12 @@
         <span class="logo">Study.</span>
         <span class="nav-tag">AI Study Partner</span>
       </div>
+
+      <div id="viewSwitcher" class="view-switcher" role="tablist" aria-label="Workspace view" hidden>
+        <button type="button" class="view-tab active" data-view="chat">Study Chat</button>
+        <button type="button" class="view-tab" data-view="courses">YT Courses</button>
+      </div>
+
       <div class="nav-actions">
         <span id="dbBadge" class="status-pill">Connecting...</span>
         <div id="userMenu" class="user-menu" hidden>
@@ -163,6 +169,139 @@
     </section>
   </main>
 
+  <!-- CourseIt-Inspired YouTube Course Workspace -->
+  <main class="container courses-container" id="coursesMain" hidden>
+    <section class="course-creator-card">
+      <div class="course-creator-head">
+        <div>
+          <h1>Turn any YouTube video into a course.</h1>
+          <p>Paste a link to get structured lessons, a 2-minute placement test, daily study plan, timestamped quizzes, and pinned notes.</p>
+        </div>
+      </div>
+
+      <form id="courseCreateForm" class="course-url-form">
+        <input
+          type="url"
+          id="ytUrlInput"
+          placeholder="Paste a YouTube video link — e.g., https://www.youtube.com/watch?v=..."
+          autocomplete="off"
+          required
+        />
+        <select id="dailyPaceSelect" class="pace-select" aria-label="Daily study pace">
+          <option value="30">30 min / day</option>
+          <option value="60" selected>60 min / day</option>
+          <option value="90">90 min / day</option>
+          <option value="120">120 min / day</option>
+        </select>
+        <button type="submit" id="buildCourseBtn">Build Course</button>
+      </form>
+
+      <details class="course-optional-notes">
+        <summary>Optional: Paste chapters or transcript if the video has captions disabled</summary>
+        <textarea id="manualNotesInput" rows="3" placeholder="Paste YouTube chapters (e.g. 0:00 Intro, 5:20 Setup) or transcript text..."></textarea>
+      </details>
+
+      <div id="courseBuildStatus" class="course-build-status" hidden>
+        <div class="spinner"></div>
+        <span id="courseBuildStatusText">Reading video &amp; building lessons, notes, and quizzes...</span>
+      </div>
+    </section>
+
+    <section class="course-workspace">
+      <!-- Left: My Saved Courses + Day-by-Day Curriculum -->
+      <aside class="course-sidebar-card">
+        <div class="course-sidebar-section">
+          <div class="course-section-head">
+            <h2>My Courses</h2>
+            <span id="coursesCountBadge" class="count-badge">0</span>
+          </div>
+          <ul id="savedCoursesList" class="saved-courses-list">
+            <li class="history-empty">Paste a YouTube link above to build your first course.</li>
+          </ul>
+        </div>
+
+        <div id="curriculumWrap" class="course-sidebar-section" hidden>
+          <div class="course-section-head">
+            <h2>Daily Plan</h2>
+            <div class="pace-pills" id="activePacePills">
+              <button type="button" class="pace-pill" data-pace="30">30m</button>
+              <button type="button" class="pace-pill" data-pace="60">60m</button>
+              <button type="button" class="pace-pill" data-pace="90">90m</button>
+              <button type="button" class="pace-pill" data-pace="120">120m</button>
+            </div>
+          </div>
+
+          <div class="course-time-summary" id="courseTimeSummary"></div>
+          <button type="button" id="openPlacementBtn" class="placement-cta-btn">Take 2-Min Placement Test</button>
+
+          <div id="dayPlanContainer" class="day-plan-container"></div>
+        </div>
+      </aside>
+
+      <!-- Right: Distraction-Free Video Player + Lesson Notes / Quiz / Pinned Notes -->
+      <div class="course-player-card" id="coursePlayerCard">
+        <div id="courseEmptyView" class="empty-state">
+          <p class="empty-title">No course selected yet</p>
+          <p class="empty-sub">Paste any lecture, tutorial, or exam revision video above to turn it into a structured day-by-day course.</p>
+        </div>
+
+        <div id="courseActiveView" hidden>
+          <div class="course-active-header">
+            <div>
+              <span id="activeCourseChannel" class="history-mode"></span>
+              <h2 id="activeLessonTitle"></h2>
+            </div>
+            <button type="button" id="toggleCompleteBtn" class="subtle-btn">Mark Complete</button>
+          </div>
+
+          <div class="yt-player-wrap">
+            <div id="ytPlayerMount"></div>
+          </div>
+
+          <div class="lesson-tabs-bar">
+            <div class="mode-selector" role="tablist">
+              <button type="button" class="mode-btn lesson-tab active" data-ltab="notes">Study Notes</button>
+              <button type="button" class="mode-btn lesson-tab" data-ltab="quiz">Lesson Quiz</button>
+              <button type="button" class="mode-btn lesson-tab" data-ltab="pinned">Pinned Notes (<span id="pinnedCount">0</span>)</button>
+            </div>
+            <div class="lesson-nav-btns">
+              <button type="button" id="prevLessonBtn" class="subtle-btn">← Prev</button>
+              <button type="button" id="nextLessonBtn" class="subtle-btn">Next →</button>
+            </div>
+          </div>
+
+          <div id="lessonNotesPane" class="lesson-pane"></div>
+
+          <div id="lessonQuizPane" class="lesson-pane" hidden></div>
+
+          <div id="lessonPinnedPane" class="lesson-pane" hidden>
+            <form id="pinNoteForm" class="pin-note-form">
+              <input type="text" id="pinNoteInput" placeholder="Write a note pinned to the current video moment..." required />
+              <button type="submit" class="new-chat-btn">+ Pin Moment</button>
+            </form>
+            <ul id="pinnedNotesList" class="pinned-notes-list"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 2-Minute Placement Test Modal -->
+  <div id="placementModal" class="auth-overlay" hidden>
+    <div class="auth-card placement-modal-card" role="dialog" aria-modal="true">
+      <div class="placement-modal-head">
+        <div>
+          <span class="history-mode">2-Minute Placement Test</span>
+          <h2>Skip what you already know</h2>
+        </div>
+        <button type="button" id="closePlacementBtn" class="pdf-remove-btn" aria-label="Close">×</button>
+      </div>
+      <p class="auth-sub" style="text-align:left;margin-bottom:16px;">Answer these quick questions. Lessons you already know will be skipped from your daily plan.</p>
+      <div id="placementQuestionsWrap" class="placement-questions-wrap"></div>
+      <button type="button" id="submitPlacementBtn" class="auth-submit-btn">Apply to My Study Plan</button>
+    </div>
+  </div>
+
   <!-- Frosted Glass Auth Modal -->
   <div id="authModal" class="auth-overlay" hidden>
     <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="authTitle">
@@ -203,5 +342,6 @@
   </footer>
 
   <script src="app.js"></script>
+  <script src="courses.js"></script>
 </body>
 </html>

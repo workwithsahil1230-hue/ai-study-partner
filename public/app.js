@@ -334,6 +334,7 @@ function applySignedInState(user) {
   authForm.reset();
   authError.hidden = true;
   loadChatHistory();
+  window.dispatchEvent(new CustomEvent('study-auth-changed', { detail: { user } }));
 }
 
 function applySignedOutState() {
@@ -365,6 +366,7 @@ function applySignedOutState() {
 
   appMain.classList.add('locked');
   authModal.hidden = false;
+  window.dispatchEvent(new CustomEvent('study-auth-changed', { detail: { user: null } }));
 }
 
 openAuthBtn.addEventListener('click', () => {
@@ -446,13 +448,18 @@ function updateInputPlaceholder() {
 function setMode(mode) {
   currentMode = mode;
   modeButtons.forEach((b) => {
+    if (!b.dataset.mode) return;
     const isMatch = b.dataset.mode === mode;
     b.classList.toggle('active', isMatch);
     b.setAttribute('aria-selected', String(isMatch));
   });
 }
 
-modeButtons.forEach((btn) => btn.addEventListener('click', () => setMode(btn.dataset.mode)));
+modeButtons.forEach((btn) => {
+  if (btn.dataset.mode) {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  }
+});
 
 // ============================================================================
 // 6. PDF UPLOAD & IMAGE (GEMINI VISION) UPLOAD
@@ -708,6 +715,7 @@ function formatMarkdown(text) {
   closeList();
   return `<div class="ai-output">${html}</div>`;
 }
+window.formatMarkdown = formatMarkdown;
 
 function tryParseInteractivePayload(rawText) {
   if (!rawText || typeof rawText !== 'string') return null;
@@ -900,7 +908,6 @@ function buildFlashcardsElement(data) {
       </div>
     `;
 
-    // Touch swipe support for mobile phones
     let touchStartX = 0;
     let swiped = false;
 
